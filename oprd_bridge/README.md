@@ -82,6 +82,15 @@ instalować SGLanga w środowisku treningowym. `CUDA_HOME_SGLANG` jest opcjonaln
 launcher nie wymusza już lokalnej ścieżki CUDA 12.8. Porty można ustawić przez
 `SG_PORT` i `TEACHER_PORT`; zajęty port przerywa start.
 
+`with_cuda_libs.sh` dodaje katalogi bibliotek wheel NVIDIA i `torch/lib` z
+interpretera SGLanga do `LD_LIBRARY_PATH` wyłącznie jego procesu. Dotyczy to
+zarówno preflight, jak i serwera; usuwa problem niewidocznej `libnvrtc.so.13`,
+jeśli biblioteka jest już zainstalowana w tym środowisku. Nie instaluje bibliotek
+i nie zmienia środowiska treningowego. Jeśli import nadal zgłasza brak NVRTC,
+trzeba sprawdzić, czy odpowiedni pakiet NVIDIA jest faktycznie zainstalowany.
+Preflight importuje `sgl_kernel` przed rejestrem modeli, aby błąd nie powtarzał
+się dla każdej architektury.
+
 Remote code tego checkpointu importuje `is_torch_fx_available`, usunięte
 w Transformers 5. `setup_train_env.sh` tworzy osobny `$OPRD/.venv-train`
 z Transformers 4.57.3, tokenizers 0.22.1 i huggingface-hub 0.36.0. Resztę

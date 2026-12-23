@@ -60,7 +60,11 @@ def main():
         torch.cuda.synchronize()
         assert torch.isfinite(x.grad).all() and torch.isfinite(w.grad).all()
         print("8 GPU + grouped_mm forward/backward: OK", flush=True)
-    subprocess.run([a.sglang_python, "-c", """
+    subprocess.run(["bash", str(Path(__file__).with_name("with_cuda_libs.sh")),
+                    a.sglang_python, "-c", """
+import torch
+# Najpierw jeden import kernela: registry inaczej powtarza blad dla kazdego modelu.
+import sgl_kernel
 from sglang.srt.models.registry import ModelRegistry
 name = 'BailingMoeV2ForCausalLM'
 if name not in ModelRegistry.get_supported_archs():

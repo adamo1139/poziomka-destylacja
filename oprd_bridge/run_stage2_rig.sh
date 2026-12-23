@@ -39,7 +39,7 @@ cleanup() { kill ${SG_PID:-} ${T_PID:-} 2>/dev/null || true; }
 trap cleanup EXIT
 
 CUDA_VISIBLE_DEVICES=0 SGLANG_ENABLE_JIT_DEEPGEMM=0 \
-  "$SGLANG_PY" -m sglang.launch_server --model-path "$STUDENT" --trust-remote-code \
+  bash "$HERE/with_cuda_libs.sh" "$SGLANG_PY" -m sglang.launch_server --model-path "$STUDENT" --trust-remote-code \
   --host 127.0.0.1 --port "$SG_PORT" --context-length 8192 --mem-fraction-static 0.85 --dtype bfloat16 \
   > "$OUT/sglang.log" 2>&1 &
 SG_PID=$!

@@ -5,6 +5,18 @@ import re
 import shutil
 
 
+def resolve_batch_size(global_batch, prompts, samples):
+    if samples < 1:
+        raise ValueError("samples musi byc dodatnie")
+    if global_batch is None:
+        global_batch = prompts * samples if prompts is not None else 256
+    if global_batch < 1 or global_batch % samples:
+        raise ValueError("global-batch-size musi byc dodatnie i podzielne przez samples")
+    if prompts is not None and prompts * samples != global_batch:
+        raise ValueError("global-batch-size musi byc rowne prompts-per-step * samples")
+    return global_batch // samples, global_batch
+
+
 def fsdp_token_mean(loss_sum, global_tokens, world_size):
     # FSDP usrednia gradienty rang: kompensujemy dzielenie przez world_size.
     return loss_sum * world_size / global_tokens

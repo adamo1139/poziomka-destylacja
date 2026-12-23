@@ -4,11 +4,26 @@ import unittest
 
 import torch
 
-from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics
+from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics, resolve_batch_size
 from train import microbatches
 
 
 class TrainingTests(unittest.TestCase):
+    def test_global_batch_and_samples(self):
+        self.assertEqual(resolve_batch_size(None, None, 1), (256, 256))
+        self.assertEqual(resolve_batch_size(256, None, 2), (128, 256))
+        self.assertEqual(resolve_batch_size(None, 6, 1), (6, 6))
+        for args in [(256, 32, 1), (255, None, 2), (0, None, 1), (256, None, 0)]:
+            with self.assertRaises(ValueError):
+                resolve_batch_size(*args)
+
+    def test_256_samples_accumulate_across_six_ranks(self):
+        seqs = [{'ids': list(range(10 + i % 20))} for i in range(256)]
+        seqs.sort(key=lambda s: -len(s['ids']))
+        batches = [microbatches(seqs[rank::6], 100, 1) for rank in range(6)]
+        self.assertEqual([len(x) for x in batches], [43, 43, 43, 43, 42, 42])
+        self.assertEqual(sum(len(mb) for rank in batches for mb in rank), 256)
+
     def test_distributed_gradient_matches_global_mean(self):
         # Nierowne liczby tokenow i pusta ranga, jak przy dopelnianiu mikrobatchy.
         pieces = [torch.tensor([1., 2.]), torch.tensor([3.]), torch.tensor([]),
@@ -45,7 +60,7 @@ class TrainingTests(unittest.TestCase):
 
     def test_microbatch_padding_respects_budget(self):
         seqs = [{'ids': [0] * n} for n in [2, 5, 3, 5]]
-        batches = microbatches(seqs, 10)
+        batches = microbatches(seqs, 10, 2)
         self.assertEqual(sum(map(len, batches)), 4)
         for batch in batches:
             self.assertLessEqual(max(len(s['ids']) for s in batch) * len(batch), 10)

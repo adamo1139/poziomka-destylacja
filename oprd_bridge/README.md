@@ -59,7 +59,9 @@ Krok wygląda tak:
 1. Uczeń generuje rollouty na SGLangu (`/generate`, t=1.0, tokeny i logproby polityki).
 2. `teacher_server.py` zwraca rzuty `P_T (h_T − mu_T)` i logproby tokenów odpowiedzi.
 3. Wszystkie rangi FSDP liczą stratę z równ. 14–15 (L2-norm rzutów, MSE, warstwy 1–15) i robią krok AdamW.
-4. Pełny state dict jest zapisywany jako safetensors w układzie HF, a SGLang wczytuje go przez `/update_weights_from_disk`.
+4. Wagi są zbierane kolejno z shardów FSDP w BF16 i przesyłane przez osobną grupę
+   NCCL do SGLanga (`/update_weights_from_distributed`, `flattened_bucket`).
+   Synchronizacja nie używa pliku, CPU stagingu całego modelu ani katalogu `sync`.
 
 Most, router MoE, końcowy norm i LM head są zamrożone. Metryka to KL(uczeń ‖ nauczyciel)
 na rolloutach ucznia (k1, k3). Jest liczona na każdym kroku i co `--eval-every` na 200 promptach val.
@@ -71,6 +73,47 @@ a eksport do kluczy per ekspert jest bezstratny.
 Rig: `run_stage2_rig.sh [argumenty train.py]`. GPU0 to SGLang, GPU1 nauczyciel, GPU2–7 trening.
 Lokalnie można przetestować samą mechanikę: `teacher_server.py --dump`, a potem
 `train.py --offline-cache ... --train-layers 15 --no-sync`.
+
+### Batch 256, pamięć i synchronizacja bez dysku
+
+Domyślny `--global-batch-size` to **256 odpowiedzi na krok**, `--samples 1`.
+Przy `--samples 2` oznacza to 128 promptów po dwie odpowiedzi. Alternatywny
+`--prompts-per-step` zachowano dla wcześniejszych komend; konflikt z globalnym
+batchem kończy się błędem. Ewaluacja nie wchodzi do batcha treningowego.
+
+W układzie 1 GPU rollout + 1 GPU nauczyciel + 6 GPU trening nie ma ośmiu rang
+optymalizatora. 256 odpowiedzi daje **42–43 odpowiedzi na rangę**, akumulowane
+przed jednym krokiem AdamW. `--micro-sequences 1` ogranicza jednoczesny forward,
+a `--micro-tokens` ogranicza padding. Puste rangi wykonują mikrobatch o zerowej
+wadze; normalizacja nadal odpowiada średniej po wszystkich tokenach odpowiedzi.
+
+SGLang otrzymuje cały batch, kolejkuje żądania i przetwarza do **32 równocześnie**
+(`SG_CONCURRENCY=32`, także rozmiar CUDA Graphs). `SG_MEM_FRACTION=0.75`
+zostawia większy zapas na grafy i transfer wag. `SG_CONTEXT_LENGTH=4096` musi
+obejmować `--max-seq-len`. Te zmienne można nadpisać przed startem.
+
+Trening domyślnie używa checkpointingu gradientów, AdamW `foreach=False`,
+reshardowania także korzenia FSDP i bez dodatkowego prefetchu warstw.
+`--moe-chunk-tokens 256` dzieli obliczenia ekspertów na mniejsze porcje,
+ograniczając chwilowe bufory rozwinięcia top-32. Nie skraca sekwencji ani
+nie zmienia globalnego batcha; może zwiększyć koszt obliczeń.
+
+`weight_sync.py` konwertuje lokalne shardy do BF16 **przed** all-gather.
+W pamięci znajduje się jeden pełny tensor źródłowy, nie pełne FP32 wagi modelu.
+Eksperci są przekazywani pod oryginalnymi nazwami HF w porcjach do
+`--sync-bucket-mb 64` MiB (pojedynczy większy tensor, np. embedding, jest niepodzielny).
+Bufor odbiornika może zajmować około dwukrotności porcji podczas spłaszczania.
+Współrzędne aktualizacji idą przez HTTP, dane tensorów wyłącznie przez NCCL.
+Przesyłamy również zamrożone parametry i bufory. KV cache jest czyszczony po
+zakończeniu całej aktualizacji; w trakcie nie wykonujemy generowania.
+Błąd częściowej aktualizacji przerywa trening. Port grupy jest przydzielany
+automatycznie (`--sync-port 0`). Obsługiwany jest jeden lokalny serwer z TP=1.
+
+Preflight sprawdza API SGLanga oraz format bajtowy `FlattenedTensorBucket`
+(`supports_multi_dtypes`). Nie wymaga instalacji SGLanga w venv treningowym.
+W metrykach są `t_sync_gather`, `t_sync_send`, `sync_gib`, `sequences`,
+`microbatches_per_rank` i maksymalne po rangach `peak_allocated_gib` /
+`peak_reserved_gib`. Zapas pamięci i rzeczywistą szybkość trzeba zmierzyć na riggu.
 
 ### Kontrola przed startem i monitoring
 
@@ -123,7 +166,7 @@ wysyłane jako artefakty. Lokalny `metrics.jsonl` pozostaje dostępny.
 
 `--keep-checkpoints 2` zachowuje dwa ostatnie ukończone eksporty HF (0 = wszystkie).
 Nowy checkpoint zapisuje się przed usunięciem starego: chwilowo potrzeba miejsca
-na trzy eksporty oraz katalog synchronizacji i jego plik tymczasowy. Checkpointy
+na trzy eksporty. Synchronizacja nie zajmuje miejsca na dysku. Checkpointy
 zawierają wagi do inferencji, **nie stan optymalizatora do wznowienia treningu**.
 Każde uruchomienie wymaga nowego `OUT`; wznowienie nie jest zaimplementowane.
 
@@ -132,9 +175,9 @@ Przykład krótkiego testu po ustawieniu ścieżek i interpreterów w `env.sh`:
 ```bash
 source /media/nvme_2tb/maked/poziomka_oprd_bridge/env.sh
 export OUT="$OPRD/runs/smoke-$(date +%Y%m%d-%H%M%S)"
-export SYNC_DIR="$OUT/sync"
-bash "$OPRD/code/run_stage2_rig.sh" \
-  --steps 3 --prompts-per-step 6 --samples 1 \
+export CODE="$OPRD/repo/oprd_bridge"
+bash "$CODE/run_stage2_rig.sh" \
+  --steps 3 --global-batch-size 256 --samples 1 \
   --max-new-tokens 256 --max-seq-len 2048 --micro-tokens 2048 \
   --grad-ckpt --eval-n 4 --eval-every 3 --save-every 3 --keep-checkpoints 1 \
   --wandb-project poziomka-oprd-bridge --wandb-name "$(basename "$OUT")"
@@ -143,3 +186,6 @@ bash "$OPRD/code/run_stage2_rig.sh" \
 Test obejmuje generowanie, nauczyciela, FSDP, synchronizację nowych wag do SGLanga,
 ewaluację i eksport. Dopiero jego wynik potwierdza zgodność całego stosu na riggu.
 Testy lokalne: `python -m unittest discover -s oprd_bridge -p test_training_utils.py -v`.
+Testy transferu i gradientów MoE: `python -m unittest discover -s oprd_bridge -p test_weight_sync.py -v`.
+Test transferu CPU uruchamia dwie rangi Gloo i lokalny TCPStore; potrzebuje
+uprawnień do połączeń lokalnych. Nie zastępuje testu NCCL i SGLanga na riggu.

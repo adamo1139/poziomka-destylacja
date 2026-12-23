@@ -13,11 +13,13 @@ BRIDGE=${BRIDGE:-$OPRD/bridge-instruktor7b-bieg15/bridge.pt}
 TRAIN_PROMPTS=${TRAIN_PROMPTS:-$OPRD/prompts-v8-jakosc50-train-16k.jsonl}
 EVAL_PROMPTS=${EVAL_PROMPTS:-$OPRD/prompts-v8-jakosc50-2k.jsonl}   # split=val (200), jak przy budowie mostu
 OUT=${OUT:-$OPRD/stage2-instruktor7b-bieg15-run1}
-SYNC_DIR=${SYNC_DIR:-$OUT/sync}           # 8 GB zapisywane co krok - najlepiej lokalny NVMe
 SGLANG_PY=${SGLANG_PY:-$OPRD/sglang-venv/bin/python}
 PY=${PY:-python3}                         # srodowisko z torch>=2.10 (F.grouped_mm na SM86) i transformers
 SG_PORT=${SG_PORT:-30000}
 TEACHER_PORT=${TEACHER_PORT:-30100}
+SG_CONCURRENCY=${SG_CONCURRENCY:-32}
+SG_MEM_FRACTION=${SG_MEM_FRACTION:-0.75}
+SG_CONTEXT_LENGTH=${SG_CONTEXT_LENGTH:-4096}
 if [[ -n "${CUDA_HOME_SGLANG:-}" ]]; then
   export CUDA_HOME="$CUDA_HOME_SGLANG"
   export PATH="$CUDA_HOME/bin:$PATH"
@@ -43,11 +45,14 @@ trap cleanup EXIT
 
 CUDA_VISIBLE_DEVICES=0 SGLANG_ENABLE_JIT_DEEPGEMM=0 \
   bash "$HERE/with_cuda_libs.sh" "$SGLANG_PY" -m sglang.launch_server --model-path "$STUDENT" --trust-remote-code \
-  --host 127.0.0.1 --port "$SG_PORT" --context-length 8192 --mem-fraction-static 0.85 --dtype bfloat16 \
+  --host 127.0.0.1 --port "$SG_PORT" --context-length "$SG_CONTEXT_LENGTH" \
+  --mem-fraction-static "$SG_MEM_FRACTION" --dtype bfloat16 \
+  --max-running-requests "$SG_CONCURRENCY" --cuda-graph-max-bs "$SG_CONCURRENCY" \
+  --chunked-prefill-size 2048 \
   > "$OUT/sglang.log" 2>&1 &
 SG_PID=$!
 CUDA_VISIBLE_DEVICES=1 "$PY" "$HERE/teacher_server.py" --teacher "$TEACHER" --bridge "$BRIDGE" \
-  --port "$TEACHER_PORT" --batch-tokens "${TEACHER_BATCH_TOKENS:-4096}" > "$OUT/teacher.log" 2>&1 &
+  --port "$TEACHER_PORT" --batch-tokens "${TEACHER_BATCH_TOKENS:-2048}" > "$OUT/teacher.log" 2>&1 &
 T_PID=$!
 
 deadline=$((SECONDS + 1800))
@@ -65,5 +70,5 @@ echo "SGLang i nauczyciel gotowi, start treningu $(date)"
 
 CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 "$PY" -m torch.distributed.run --standalone --nproc-per-node 6 "$HERE/train.py" \
   --student "$STUDENT" --bridge "$BRIDGE" --prompts "$TRAIN_PROMPTS" --eval-prompts "$EVAL_PROMPTS" \
-  --out "$OUT" --sync-dir "$SYNC_DIR" --sglang "http://127.0.0.1:$SG_PORT" \
+  --out "$OUT" --sglang "http://127.0.0.1:$SG_PORT" \
   --teacher "http://127.0.0.1:$TEACHER_PORT" "$@" 2>&1 | tee -a "$OUT/train.log"

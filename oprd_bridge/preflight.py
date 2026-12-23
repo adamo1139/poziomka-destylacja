@@ -70,6 +70,16 @@ name = 'BailingMoeV2ForCausalLM'
 if name not in ModelRegistry.get_supported_archs():
     raise RuntimeError('Ten SGLang nie obsluguje ' + name)
 print('SGLang: BailingMoeV2ForCausalLM OK')
+from sglang.srt.managers.io_struct import UpdateWeightsFromDistributedReqInput
+UpdateWeightsFromDistributedReqInput(names=['probe'], dtypes=['bfloat16'], shapes=[[1]],
+                                    load_format='flattened_bucket', flush_cache=False)
+from sglang.srt.model_executor.model_runner import ModelRunner
+if not hasattr(ModelRunner, '_update_bucketed_weights_from_distributed'):
+    raise RuntimeError('SGLang nie obsluguje synchronizacji flattened_bucket')
+from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+if not getattr(FlattenedTensorBucket, 'supports_multi_dtypes', False):
+    raise RuntimeError('Synchronizacja wymaga flattened_bucket z protokolem uint8 (supports_multi_dtypes)')
+print('SGLang: distributed flattened_bucket weight sync API OK')
 """], check=True, timeout=300)
 
 

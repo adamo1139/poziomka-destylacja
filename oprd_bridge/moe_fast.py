@@ -36,11 +36,12 @@ def _grouped_mm(x, w, offs):
 
 
 class FusedExperts(nn.Module):
-    def __init__(self, experts: nn.ModuleList):
+    def __init__(self, experts: nn.ModuleList, chunk_tokens=0):
         super().__init__()
         self.num_experts = len(experts)
         self.inter = experts[0].gate_proj.weight.shape[0]
         self.act_fn = experts[0].act_fn
+        self.chunk_tokens = chunk_tokens
         self.gate_up = nn.Parameter(torch.stack([
             torch.cat([e.gate_proj.weight, e.up_proj.weight], dim=0) for e in experts
         ]).detach().clone())
@@ -48,6 +49,16 @@ class FusedExperts(nn.Module):
 
     def forward(self, x, topk_idx, topk_weight):
         """x (T, H), topk_idx/topk_weight (T, K) -> (T, H) w dtype x."""
+        if self.chunk_tokens and x.shape[0] > self.chunk_tokens:
+            return torch.cat([
+                self._forward_chunk(x[start:start + self.chunk_tokens],
+                                    topk_idx[start:start + self.chunk_tokens],
+                                    topk_weight[start:start + self.chunk_tokens])
+                for start in range(0, x.shape[0], self.chunk_tokens)
+            ])
+        return self._forward_chunk(x, topk_idx, topk_weight)
+
+    def _forward_chunk(self, x, topk_idx, topk_weight):
         n_tok, k = topk_idx.shape
         flat = topk_idx.reshape(-1)
         expert_sorted, perm = torch.sort(flat)
@@ -81,11 +92,11 @@ def moe_blocks(model):
     return [(name, m) for name, m in model.named_modules() if type(m).__name__ == "BailingMoeV2SparseMoeBlock"]
 
 
-def patch_model(model):
+def patch_model(model, chunk_tokens=0):
     """Podmienia ekspertow we wszystkich blokach MoE na FusedExperts (w miejscu)."""
     blocks = moe_blocks(model)
     for _, block in blocks:
-        block.fused_experts = FusedExperts(block.experts)
+        block.fused_experts = FusedExperts(block.experts, chunk_tokens=chunk_tokens)
         del block.experts
         block.forward = types.MethodType(_fast_block_forward, block)
     return len(blocks)

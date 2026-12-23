@@ -6,7 +6,7 @@ Krok (alg. 1, linie 16-19):
   2. rank 0: nauczyciel (teacher_server.py) - z_T = P_T (h_T - mu_T) i logproby tokenow
   3. wszystkie rangi: forward/backward ucznia, strata = srednia po warstwach z
      ||norm(P_S h_S) - norm(z_T)||^2 / r po tokenach odpowiedzi; krok AdamW
-  4. pelny state_dict -> safetensors w ukladzie HF -> SGLang /update_weights_from_disk
+  4. strumien wag BF16 przez NCCL -> SGLang (bez dysku, porcje 64 MiB)
 
 Most, LM head, koncowy norm i router MoE sa zamrozone (decyzja: najpierw sam Bridge,
 bez OPD; router zamrozony, zeby strata na stanach posrednich nie rozjechala routingu).
@@ -37,9 +37,10 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from common import LayerCapture, read_jsonl, render_prompt_ids
-from moe_fast import moe_blocks, patch_model, split_fused_state_dict
+from moe_fast import moe_blocks, patch_model
 from teacher_server import decode as decode_teacher
-from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics
+from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics, resolve_batch_size
+from weight_sync import ServingSync, sync_model, full_bf16, hf_views
 
 
 def post(url, payload, timeout=3600):
@@ -101,7 +102,7 @@ class Rollouts:
             lp = r["meta_info"]["output_token_logprobs"]  # [(logprob, token_id, tekst)]
             out_ids = [t[1] for t in lp]
             if not out_ids:
-                continue
+                raise ValueError("Pusta odpowiedz SGLanga zmniejszylaby globalny batch; przerywam krok")
             seqs.append({"ids": prompt_ids + out_ids, "start": len(prompt_ids), "s_logp": [t[0] for t in lp],
                          "finish": (r["meta_info"].get("finish_reason") or {}).get("type")})
         if not seqs:
@@ -143,7 +144,7 @@ def build_model(args, device):
 
     model = AutoModelForCausalLM.from_pretrained(
         args.student, dtype=torch.bfloat16, attn_implementation=args.attn, trust_remote_code=True).to(device)
-    patch_model(model)
+    patch_model(model, chunk_tokens=args.moe_chunk_tokens)
     if args.grad_ckpt:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     train_layers = set(map(int, args.train_layers.split(","))) if args.train_layers else None
@@ -163,19 +164,27 @@ def build_model(args, device):
     for layer in model.model.layers:
         if trainable(layer):
             layer.float()
-        fully_shard(layer, mp_policy=mp)
+        fully_shard(layer, mp_policy=mp, reshard_after_forward=True)
+        # Bound transient all-gather buffers on 24 GiB cards.
+        layer.set_modules_to_forward_prefetch([])
+        layer.set_modules_to_backward_prefetch([])
     if trainable(model.get_input_embeddings()):  # w Bailingu: model.word_embeddings
         model.get_input_embeddings().float()
-    fully_shard(model.model, mp_policy=mp)
+    fully_shard(model.model, mp_policy=mp, reshard_after_forward=True)
+    model.model.set_modules_to_forward_prefetch([])
+    model.model.set_modules_to_backward_prefetch([])
     return model
 
 
 def export_hf(model, out_dir, src_dir):
     """Pelne wagi (wszystkie rangi wolaja) -> rank 0 zapisuje katalog HF ladowalny przez SGLang/HF."""
     from safetensors.torch import save_file
-    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
-
-    sd = get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
+    sd = {}
+    for name, tensor in model.state_dict().items():
+        full = full_bf16(tensor)
+        if dist.get_rank() == 0:
+            sd.update({key: value.contiguous() for key, value in hf_views(name, full.cpu())})
+        del full
     if dist.get_rank() != 0:
         return
     out_dir = Path(out_dir)
@@ -183,7 +192,6 @@ def export_hf(model, out_dir, src_dir):
     for f in Path(src_dir).iterdir():  # config, tokenizer, remote code - bez wag i indeksu
         if f.is_file() and not f.name.endswith((".safetensors", ".safetensors.index.json", ".bin")):
             shutil.copy2(f, out_dir / f.name)
-    sd = {k: v.to(torch.bfloat16).contiguous() for k, v in split_fused_state_dict(sd).items()}
     tmp = out_dir / "model.safetensors.tmp"
     save_file(sd, str(tmp), metadata={"format": "pt"})
     os.replace(tmp, out_dir / "model.safetensors")
@@ -191,13 +199,13 @@ def export_hf(model, out_dir, src_dir):
 
 # ---------------------------------------------------------------- strata
 
-def microbatches(seqs, max_tokens):
+def microbatches(seqs, max_tokens, max_sequences=1):
     seqs = sorted(seqs, key=lambda s: len(s["ids"]))
     out, cur = [], []
     for s in seqs:
         if len(s["ids"]) > max_tokens:
             raise ValueError(f"Sekwencja {len(s['ids'])} przekracza --micro-tokens={max_tokens}")
-        if cur and len(s["ids"]) * (len(cur) + 1) > max_tokens:
+        if cur and (len(s["ids"]) * (len(cur) + 1) > max_tokens or len(cur) >= max_sequences):
             out.append(cur)
             cur = []
         cur.append(s)
@@ -238,11 +246,14 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--sglang", default="http://127.0.0.1:30000")
     p.add_argument("--teacher", default="http://127.0.0.1:30100")
-    p.add_argument("--sync-dir", help="Katalog wag dla SGLanga (lokalny szybki dysk); domyslnie OUT/sync.")
+    p.add_argument("--sync-dir", help="Przestarzale; synchronizacja NCCL nie uzywa katalogu.")
+    p.add_argument("--sync-bucket-mb", type=int, default=64)
+    p.add_argument("--sync-port", type=int, default=0, help="Port grupy aktualizacji; 0 = wolny port.")
     p.add_argument("--offline-cache", help="Cache z teacher_server.py --dump zamiast SGLanga i nauczyciela.")
     p.add_argument("--steps", type=int, default=500)
-    p.add_argument("--prompts-per-step", type=int, default=32)
-    p.add_argument("--samples", type=int, default=2)
+    p.add_argument("--global-batch-size", type=int, help="Liczba odpowiedzi na krok; domyslnie 256.")
+    p.add_argument("--prompts-per-step", type=int, help="Alternatywnie: liczba promptow przed pomnozeniem przez samples.")
+    p.add_argument("--samples", type=int, default=1)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--max-new-tokens", type=int, default=2048)
     p.add_argument("--max-seq-len", type=int, default=4096, help="Twardy limit prompt + odpowiedz.")
@@ -255,7 +266,10 @@ def main():
     p.add_argument("--train-layers", help="Tylko te warstwy trenowalne (lokalne testy pamieciowe).")
     p.add_argument("--micro-tokens", type=int, default=4096,
                    help="Tokeny (z paddingiem) na mikrobatch; wejscie ekspertow to x32 tyle wierszy.")
-    p.add_argument("--grad-ckpt", action="store_true", help="Gradient checkpointing warstw (mniej pamieci).")
+    p.add_argument("--micro-sequences", type=int, default=1, help="Maks. sekwencji na forward; reszta przez akumulacje.")
+    p.add_argument("--moe-chunk-tokens", type=int, default=256, help="Limit tokenow w pojedynczym grouped GEMM; 0 = bez podzialu.")
+    p.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True,
+                   help="Gradient checkpointing warstw (domyslnie wlaczony).")
     p.add_argument("--attn", default="sdpa")
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-n", type=int, default=200)
@@ -269,11 +283,17 @@ def main():
     p.add_argument("--no-sync", action="store_true", help="Bez aktualizacji SGLanga (tylko testy).")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
+    try:
+        args.prompts_per_step, args.global_batch_size = resolve_batch_size(
+            args.global_batch_size, args.prompts_per_step, args.samples)
+    except ValueError as exc:
+        p.error(str(exc))
     args.layers = [int(x) for x in args.layers.split(",")]
     if not 0 < args.max_new_tokens < args.max_seq_len <= args.micro_tokens:
         p.error("Wymagane: 0 < max-new-tokens < max-seq-len <= micro-tokens")
     if min(args.steps, args.prompts_per_step, args.samples, args.eval_every, args.save_every,
-           args.control_timeout_minutes) < 1 or min(args.eval_n, args.keep_checkpoints) < 0:
+           args.control_timeout_minutes, args.micro_sequences, args.sync_bucket_mb) < 1 or min(
+               args.eval_n, args.keep_checkpoints, args.moe_chunk_tokens) < 0:
         p.error("Nieprawidlowe liczby krokow, promptow lub checkpointow")
     if args.temperature != 1.0:
         p.error("Estymatory KL wymagaja rolloutow z --temperature 1.0")
@@ -305,7 +325,6 @@ def main():
 
     torch.manual_seed(args.seed)
     out = Path(args.out)
-    sync_dir = Path(args.sync_dir or out / "sync")
     def prepare_output():
         out.mkdir(parents=True, exist_ok=True)
         if (out / "args.json").exists() or (out / "metrics.jsonl").exists():
@@ -323,7 +342,10 @@ def main():
     params = [p for p in model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in params)  # DTensor: numel globalny
     log0(f"world {world}, trenowalne parametry {n_train / 1e9:.2f}B, warstwy straty {args.layers}, r={args.rank}")
-    opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.999), weight_decay=args.weight_decay)
+    log0(f"global batch {args.global_batch_size} odpowiedzi = {args.prompts_per_step} promptow x {args.samples}; "
+         f"{world} rang treningu, micro-sequences={args.micro_sequences}, akumulacja gradientow")
+    opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.999),
+                            weight_decay=args.weight_decay, foreach=False)
     warm = max(1, int(args.warmup * args.steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: (s + 1) / warm if s < warm else
                                               0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, args.steps - warm))))
@@ -342,6 +364,12 @@ def main():
         nonlocal ro
         ro = Rollouts(args, tok)
     rank0_call(setup_rollouts)
+    sender = None
+    def setup_sync():
+        nonlocal sender
+        if not args.no_sync and not args.offline_cache:
+            sender = ServingSync(args.sglang, args.sync_bucket_mb, args.sync_port)
+    rank0_call(setup_sync)
     metrics_f = open(out / "metrics.jsonl", "a") if rank == 0 else None
     wb = None
     def setup_wandb():
@@ -376,13 +404,16 @@ def main():
     model.train()
     rank0_call(lambda: evaluate(0))
     for step in range(1, args.steps + 1):
+        torch.cuda.reset_peak_memory_stats(device)
         t0 = time.time()
         seqs = rank0_call(lambda: ro.batch())
         t_roll = time.time() - t0
         # rownowazenie tokenow miedzy rangami, potem wspolna liczba mikrobatchy (FSDP wymaga rownych krokow)
         seqs_sorted = sorted(seqs, key=lambda s: -len(s["ids"]))
         mine = [s for i, s in enumerate(seqs_sorted) if i % world == rank]
-        mbs = microbatches(mine, args.micro_tokens)
+        if len(seqs) != args.global_batch_size:
+            raise ValueError(f"Niepelny global batch: {len(seqs)} != {args.global_batch_size}")
+        mbs = microbatches(mine, args.micro_tokens, args.micro_sequences)
         n_mb = torch.tensor(len(mbs), device=device)
         dist.all_reduce(n_mb, op=dist.ReduceOp.MAX)
         n_tok = torch.tensor(float(sum(len(s["ids"]) - s["start"] for s in seqs)), device=device)
@@ -399,6 +430,7 @@ def main():
             fsdp_token_mean(loss * scale, n_tok, world).backward()
             loss_sum += loss.detach() * scale
             cos_sum += cos
+            del loss, cos
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
         opt.step()
         sched.step()
@@ -407,17 +439,17 @@ def main():
             dist.all_reduce(t)
         expert = torch.stack([v for _, v in sorted(load.items())]).float()
         dist.all_reduce(expert)
+        torch.cuda.synchronize(device)
         t_train = time.time() - t0 - t_roll
 
         t1 = time.time()
+        sync_metrics = {}
         if not args.no_sync and not args.offline_cache:
-            export_hf(model, sync_dir, args.student)
-            def update_serving():
-                r = post(args.sglang + "/update_weights_from_disk", {"model_path": str(sync_dir)})
-                if not r.get("success"):
-                    raise RuntimeError(f"SGLang nie przyjal wag: {r}")
-            rank0_call(update_serving)
+            sync_metrics = sync_model(model, sender, rank0_call)
         t_sync = time.time() - t1
+        memory = torch.tensor([torch.cuda.max_memory_allocated(device),
+                               torch.cuda.max_memory_reserved(device)], device=device, dtype=torch.float64)
+        dist.all_reduce(memory, op=dist.ReduceOp.MAX)
 
         if rank == 0:
             cos_l = (cos_sum / n_tok).tolist()
@@ -430,6 +462,10 @@ def main():
                  "expert_max_share": float(share.max(1).values.mean() * share.shape[1]),  # 1.0 = rowno
                  "experts_unused": float((expert == 0).float().sum(1).mean()),
                  "t_rollout": round(t_roll, 1), "t_train": round(t_train, 1), "t_sync": round(t_sync, 1)}
+            m.update(sync_metrics)
+            m.update({"sequences": len(seqs), "microbatches_per_rank": int(n_mb),
+                      "peak_allocated_gib": float(memory[0] / 1024**3),
+                      "peak_reserved_gib": float(memory[1] / 1024**3)})
             print(json.dumps(m), flush=True)
             record(m)
         if step % args.eval_every == 0:
@@ -441,6 +477,7 @@ def main():
                 prune_checkpoints(out, args.keep_checkpoints)
             rank0_call(finish_checkpoint)
             log0(f"checkpoint {out / f'step_{step:05d}'}")
+    rank0_call(sender.close if sender is not None else lambda: None)
     if rank == 0:
         metrics_f.close()
         if wb is not None:

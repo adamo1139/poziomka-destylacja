@@ -2,6 +2,9 @@
 # Etap 2 OPRD-Bridge na riggu (8x 3090 Ti): GPU0 SGLang, GPU1 nauczyciel, GPU2-7 trening (FSDP, 6 rang).
 # Wszystkie sciezki mozna nadpisac zmiennymi srodowiskowymi - domyslne sa z maszyny, na ktorej budowalismy most.
 set -euo pipefail
+# Wymagana konfiguracja rigga 8x3090 Ti: bez SHM, P2P przez topologie SYS.
+export NCCL_SHM_DISABLE=1
+export NCCL_P2P_LEVEL=SYS
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPRD=${OPRD:-/media/adamo/21c5549f-7ee2-497f-9c44-8fec44fce4ba/projects/OPRD}
 STUDENT=${STUDENT:-$OPRD/poziomka_instruct_eksperyment_bieg15_5214.}

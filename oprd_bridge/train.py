@@ -278,10 +278,15 @@ def main():
     if args.temperature != 1.0:
         p.error("Estymatory KL wymagaja rolloutow z --temperature 1.0")
 
-    dist.init_process_group("nccl")
-    rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     torch.cuda.set_device(device)
+    # Eager init: bledy komunikacji ujawniaja sie przed ladowaniem modelu i ewaluacja.
+    dist.init_process_group("nccl", device_id=device)
+    rank, world = dist.get_rank(), dist.get_world_size()
+    probe = torch.ones(1, device=device)
+    dist.all_reduce(probe)
+    if probe.item() != world:
+        raise RuntimeError("Niepoprawny wynik poczatkowej kontroli NCCL")
     # Dlugie rollouty i ewaluacja czekaja na CPU, bez wiszacych kolektywow NCCL.
     control = dist.new_group(backend="gloo", timeout=timedelta(minutes=args.control_timeout_minutes))
 

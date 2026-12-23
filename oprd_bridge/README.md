@@ -82,6 +82,11 @@ instalować SGLanga w środowisku treningowym. `CUDA_HOME_SGLANG` jest opcjonaln
 launcher nie wymusza już lokalnej ścieżki CUDA 12.8. Porty można ustawić przez
 `SG_PORT` i `TEACHER_PORT`; zajęty port przerywa start.
 
+Rigga wymaga `NCCL_SHM_DISABLE=1` i `NCCL_P2P_LEVEL=SYS`; launcher ustawia je
+jawnie dla wszystkich uruchamianych procesów. To konfiguracja tego hosta,
+nie uniwersalne zalecenie dla innych maszyn. Trener inicjalizuje NCCL na wybranym
+GPU i sprawdza `all_reduce` przed ładowaniem modelu oraz ewaluacją.
+
 `with_cuda_libs.sh` dodaje katalogi bibliotek wheel NVIDIA i `torch/lib` z
 interpretera SGLanga do `LD_LIBRARY_PATH` wyłącznie jego procesu. Dotyczy to
 zarówno preflight, jak i serwera; usuwa problem niewidocznej `libnvrtc.so.13`,

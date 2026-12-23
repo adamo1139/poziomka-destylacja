@@ -19,6 +19,7 @@ import base64
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
+import time
 
 import numpy as np
 import torch
@@ -59,8 +60,11 @@ class Teacher:
             cur.append(i)
         if cur:
             batches.append(cur)
+        started = last_progress = time.monotonic()
+        completed = 0
+        print(f"SCORE start: {len(seqs)} sekwencji, {len(batches)} mikrobatchy", flush=True)
         decoder, head = self.model.get_decoder(), self.model.get_output_embeddings()
-        for batch in batches:
+        for batch_idx, batch in enumerate(batches):
             width = max(len(seqs[i]["ids"]) for i in batch)
             ids = torch.zeros((len(batch), width), dtype=torch.long)
             mask = torch.zeros_like(ids)
@@ -80,6 +84,11 @@ class Teacher:
                 logits = head(last[b, start - 1: end - 1]).float()  # przy offloadzie accelerate sam przenosi wejscie
                 logp = torch.log_softmax(logits, -1).gather(-1, ids[b, start:end, None].to(logits.device))[:, 0]
                 out[i] = {"z": z.half().cpu().numpy(), "logp": logp.cpu().tolist()}
+            completed += len(batch)
+            if batch_idx == 0 or batch_idx + 1 == len(batches) or time.monotonic() - last_progress >= 30:
+                print(f"SCORE {completed}/{len(seqs)} sekwencji, "
+                      f"mikrobatch {batch_idx + 1}/{len(batches)}, {time.monotonic() - started:.1f}s", flush=True)
+                last_progress = time.monotonic()
         return out
 
 

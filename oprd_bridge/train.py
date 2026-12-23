@@ -90,6 +90,8 @@ class Rollouts:
     def generate(self, prompts, seed=None):
         a = self.args
         ids = [render_prompt_ids(self.tok, p["messages"], False) for p in prompts for _ in range(a.samples)]
+        started = time.monotonic()
+        print(f"ROLLOUT start: {len(ids)} odpowiedzi -> SGLang", flush=True)
         sp = {"temperature": a.temperature, "top_p": 1.0, "max_new_tokens": a.max_new_tokens,
               "stop_token_ids": [self.im_end]}
         if seed is not None:
@@ -109,15 +111,19 @@ class Rollouts:
             raise ValueError("SGLang nie wygenerowal zadnych tokenow odpowiedzi")
         if any(len(s["ids"]) > a.max_seq_len for s in seqs):
             raise ValueError("SGLang przekroczyl limit dlugosci sekwencji")
+        print(f"ROLLOUT done: {len(seqs)} odpowiedzi, {time.monotonic() - started:.1f}s", flush=True)
         return seqs
 
     def score(self, seqs):
         a = self.args
+        started = time.monotonic()
+        print(f"TEACHER start: {len(seqs)} odpowiedzi -> /score (postep w teacher.log)", flush=True)
         res = decode_teacher(post(a.teacher + "/score", {
             "seqs": [{"ids": s["ids"], "start": s["start"]} for s in seqs],
             "layers": a.layers, "rank": a.rank})["results"])
         for s, r in zip(seqs, res):
             s["z"], s["t_logp"] = torch.from_numpy(r["z"].copy()), r["logp"]
+        print(f"TEACHER done: {len(seqs)} odpowiedzi, {time.monotonic() - started:.1f}s", flush=True)
         return seqs
 
     def batch(self):
@@ -406,7 +412,9 @@ def main():
     for step in range(1, args.steps + 1):
         torch.cuda.reset_peak_memory_stats(device)
         t0 = time.time()
+        log0(f"STEP {step}/{args.steps}: rollout + teacher, global batch={args.global_batch_size}")
         seqs = rank0_call(lambda: ro.batch())
+        log0(f"STEP {step}: batch odebrany przez rangi; przygotowanie FSDP")
         t_roll = time.time() - t0
         # rownowazenie tokenow miedzy rangami, potem wspolna liczba mikrobatchy (FSDP wymaga rownych krokow)
         seqs_sorted = sorted(seqs, key=lambda s: -len(s["ids"]))
@@ -420,7 +428,10 @@ def main():
         load.clear()
         cos_sum = torch.zeros(len(args.layers), device=device)
         loss_sum = torch.zeros((), device=device)
-        for k in range(int(n_mb)):
+        n_micro = int(n_mb)
+        log0(f"STEP {step}: TRAIN start, {n_micro} mikrobatchy/range")
+        last_progress = time.monotonic()
+        for k in range(n_micro):
             if k < len(mbs):
                 loss, cos = bridge_loss(model, mbs[k], P_S, args.layers, device, pad_id)
                 scale = 1.0
@@ -431,6 +442,14 @@ def main():
             loss_sum += loss.detach() * scale
             cos_sum += cos
             del loss, cos
+            if rank == 0 and (k == 0 or k + 1 == n_micro or time.monotonic() - last_progress >= 30):
+                # Completion, not just CPU enqueue; only at sparse progress points.
+                torch.cuda.synchronize(device)
+                log0(f"STEP {step}: TRAIN mikrobatch {k + 1}/{n_micro}, "
+                     f"czas kroku={time.time() - t0:.1f}s, "
+                     f"allocated={torch.cuda.memory_allocated(device) / 1024**3:.2f} GiB")
+                last_progress = time.monotonic()
+        log0(f"STEP {step}: OPTIMIZER start")
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
         opt.step()
         sched.step()
@@ -445,7 +464,9 @@ def main():
         t1 = time.time()
         sync_metrics = {}
         if not args.no_sync and not args.offline_cache:
+            log0(f"STEP {step}: SYNC start (NCCL)")
             sync_metrics = sync_model(model, sender, rank0_call)
+            log0(f"STEP {step}: SYNC done")
         t_sync = time.time() - t1
         memory = torch.tensor([torch.cuda.max_memory_allocated(device),
                                torch.cuda.max_memory_reserved(device)], device=device, dtype=torch.float64)

@@ -19,6 +19,7 @@ class TrainingCharts:
         groups = {
             "bridge_loss": ("Normalized Bridge loss", ["train/loss"]),
             "grad_norm": ("Gradient norm", ["train/grad_norm"]),
+            "allocation_retries": ("Allocation retries per step (max across ranks)", ["train/alloc_retries_max"]),
             "learning_rate": ("Learning rate", ["train/lr"]),
             "bridge_cosine": ("Bridge cosine by layer", [f"train/cos_layer_{l}" for l in self.layers]),
             "kl": ("Sampled-token KL: train / eval", [f"{p}/{k}" for p in ("train", "eval") for k in ("kl_k1", "kl_k3")]),

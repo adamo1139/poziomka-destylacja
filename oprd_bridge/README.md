@@ -115,6 +115,14 @@ Nie zastępuje to pomiaru VRAM pełnego treningu FSDP na riggu.
 Nie skraca sekwencji ani
 nie zmienia globalnego batcha; może zwiększyć koszt obliczeń.
 
+Launcher ustawia tylko procesom treningu
+`TRAIN_ALLOC_CONF=backend:native,expandable_segments:True` (można nadpisać).
+Rozszerzalne segmenty ograniczają fragmentację przy zmiennych długościach
+sekwencji. Nie zmienia to `NCCL_CUMEM_ENABLE=0` ani ustawień allocatora SGLanga.
+`train/alloc_retries_max` i panel `charts/allocation_retries` pokazują maksymalną
+liczbę ponowień alokacji na rangę w danym kroku; celem jest zero. Nie jest to
+gwarancja braku OOM dla dowolnego batcha.
+
 `weight_sync.py` konwertuje lokalne shardy do BF16 **przed** all-gather.
 W pamięci znajduje się jeden pełny tensor źródłowy, nie pełne FP32 wagi modelu.
 Eksperci są przekazywani pod oryginalnymi nazwami HF w porcjach do

@@ -427,6 +427,7 @@ def main():
     rank0_call(lambda: evaluate(0))
     for step in range(1, args.steps + 1):
         torch.cuda.reset_peak_memory_stats(device)
+        alloc_retries_start = torch.cuda.memory_stats(device).get("num_alloc_retries", 0)
         t0 = time.time()
         log0(f"STEP {step}/{args.steps}: rollout + teacher, global batch={args.global_batch_size}")
         seqs = rank0_call(lambda: ro.batch())
@@ -487,7 +488,9 @@ def main():
             log0(f"STEP {step}: SYNC done")
         t_sync = time.time() - t1
         memory = torch.tensor([torch.cuda.max_memory_allocated(device),
-                               torch.cuda.max_memory_reserved(device)], device=device, dtype=torch.float64)
+                               torch.cuda.max_memory_reserved(device),
+                               torch.cuda.memory_stats(device).get("num_alloc_retries", 0) - alloc_retries_start],
+                              device=device, dtype=torch.float64)
         dist.all_reduce(memory, op=dist.ReduceOp.MAX)
 
         if rank == 0:
@@ -506,6 +509,7 @@ def main():
             m.update({"sequences": len(seqs), "microbatches_per_rank": int(n_mb),
                       "peak_allocated_gib": float(memory[0] / 1024**3),
                       "peak_reserved_gib": float(memory[1] / 1024**3)})
+            m["alloc_retries_max"] = int(memory[2])
             print(json.dumps(m), flush=True)
             record(m)
         if step % args.eval_every == 0:

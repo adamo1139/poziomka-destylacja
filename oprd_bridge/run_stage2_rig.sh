@@ -79,6 +79,11 @@ until curl -sf -m 2 "http://127.0.0.1:$TEACHER_PORT/" >/dev/null; do
 done
 echo "SGLang i nauczyciel gotowi, start treningu $(date)"
 
+# Variable sequence lengths otherwise leave poorly reusable allocator segments.
+# Scope this to training only; SGLang retains its own allocator/graph settings.
+TRAIN_ALLOC_CONF=${TRAIN_ALLOC_CONF:-backend:native,expandable_segments:True}
+echo "Allocator treningu: $TRAIN_ALLOC_CONF"
+PYTORCH_ALLOC_CONF="$TRAIN_ALLOC_CONF" PYTORCH_CUDA_ALLOC_CONF="$TRAIN_ALLOC_CONF" \
 CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 "$PY" -m torch.distributed.run --standalone --nproc-per-node 6 "$HERE/train.py" \
   --student "$STUDENT" --bridge "$BRIDGE" --prompts "$TRAIN_PROMPTS" --eval-prompts "$EVAL_PROMPTS" \
   --out "$OUT" --sglang "http://127.0.0.1:$SG_PORT" \

@@ -41,6 +41,7 @@ from moe_fast import moe_blocks, patch_model
 from teacher_server import decode as decode_teacher
 from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics, resolve_batch_size
 from weight_sync import ServingSync, sync_model, full_bf16, hf_views
+from wandb_charts import TrainingCharts
 
 
 def post(url, payload, timeout=3600):
@@ -59,6 +60,7 @@ def log0(*a):
 class Rollouts:
     def __init__(self, args, tok):
         self.args, self.tok = args, tok
+        self.generate_seconds = self.teacher_seconds = 0.0
         self.im_end = tok.convert_tokens_to_ids("<|im_end|>")
         self.prompts = [r for r in read_jsonl(args.prompts) if r.get("split", "train") == "train"]
         self.eval_prompts = [r for r in read_jsonl(args.eval_prompts or args.prompts) if r.get("split") == "val"]
@@ -111,7 +113,8 @@ class Rollouts:
             raise ValueError("SGLang nie wygenerowal zadnych tokenow odpowiedzi")
         if any(len(s["ids"]) > a.max_seq_len for s in seqs):
             raise ValueError("SGLang przekroczyl limit dlugosci sekwencji")
-        print(f"ROLLOUT done: {len(seqs)} odpowiedzi, {time.monotonic() - started:.1f}s", flush=True)
+        self.generate_seconds = time.monotonic() - started
+        print(f"ROLLOUT done: {len(seqs)} odpowiedzi, {self.generate_seconds:.1f}s", flush=True)
         return seqs
 
     def score(self, seqs):
@@ -123,7 +126,8 @@ class Rollouts:
             "layers": a.layers, "rank": a.rank})["results"])
         for s, r in zip(seqs, res):
             s["z"], s["t_logp"] = torch.from_numpy(r["z"].copy()), r["logp"]
-        print(f"TEACHER done: {len(seqs)} odpowiedzi, {time.monotonic() - started:.1f}s", flush=True)
+        self.teacher_seconds = time.monotonic() - started
+        print(f"TEACHER done: {len(seqs)} odpowiedzi, {self.teacher_seconds:.1f}s", flush=True)
         return seqs
 
     def batch(self):
@@ -384,6 +388,7 @@ def main():
         log0("SYNC PROBE OK: transfer NCCL i flush KV zakonczone przed ewaluacja")
     metrics_f = open(out / "metrics.jsonl", "a") if rank == 0 else None
     wb = None
+    charts = TrainingCharts(args.layers)
     def setup_wandb():
         nonlocal wb
         if args.wandb_project:
@@ -394,13 +399,18 @@ def main():
             wb.define_metric("optimizer_step")
             wb.define_metric("train/*", step_metric="optimizer_step")
             wb.define_metric("eval/*", step_metric="optimizer_step")
+            wb.define_metric("charts/*", step_metric="optimizer_step")
     rank0_call(setup_wandb)
 
     def record(m):
         metrics_f.write(json.dumps(m) + "\n")
         metrics_f.flush()
         if wb is not None:
-            wb.log(wandb_metrics(m, args.layers))
+            values = charts.update(m)
+            if m.get("eval") or m["step"] == 1 or m["step"] % args.eval_every == 0 or m["step"] == args.steps:
+                import wandb
+                values.update(charts.plots(wandb.plot))
+            wb.log(values)
 
     def evaluate(step):
         if args.offline_cache or not args.eval_n:
@@ -492,6 +502,7 @@ def main():
                  "experts_unused": float((expert == 0).float().sum(1).mean()),
                  "t_rollout": round(t_roll, 1), "t_train": round(t_train, 1), "t_sync": round(t_sync, 1)}
             m.update(sync_metrics)
+            m.update(t_generate=ro.generate_seconds, t_teacher=ro.teacher_seconds)
             m.update({"sequences": len(seqs), "microbatches_per_rank": int(n_mb),
                       "peak_allocated_gib": float(memory[0] / 1024**3),
                       "peak_reserved_gib": float(memory[1] / 1024**3)})

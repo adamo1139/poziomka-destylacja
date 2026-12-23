@@ -30,6 +30,13 @@ def wandb_metrics(metrics, layers):
             out.update({f"{prefix}/cos_layer_{l}": v for l, v in zip(layers, value)})
         elif key not in ("step", "eval"):
             out[f"{prefix}/{key}"] = value
+    if prefix == "train" and all(k in metrics for k in ("t_rollout", "t_train", "t_sync", "tokens")):
+        seconds = sum(metrics[k] for k in ("t_rollout", "t_train", "t_sync"))
+        out["train/step_seconds"] = seconds
+        if seconds > 0:
+            out["train/generated_tok_s"] = metrics["tokens"] / seconds
+        if metrics.get("t_generate", 0) > 0:
+            out["train/rollout_tok_s"] = metrics["tokens"] / metrics["t_generate"]
     return out
 
 

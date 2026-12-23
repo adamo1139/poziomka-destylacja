@@ -76,6 +76,17 @@ Lokalnie można przetestować samą mechanikę: `teacher_server.py --dump`, a po
 
 ### Batch 256, pamięć i synchronizacja bez dysku
 
+W&B: sekcja `charts/` zawiera zbiorcze wykresy straty Bridge, gradientu, LR,
+podobieństwa wszystkich warstw, KL train/eval, długości i ucięć odpowiedzi,
+czasów etapów, synchronizacji, VRAM i tok/s. Aktualizuje się po pierwszym kroku,
+przy ewaluacji i na końcu; zwykłe skalary `train/` nadal trafiają co krok.
+Wspólna oś to `optimizer_step`, także dla rzadszej ewaluacji.
+Jak w OPRD Zakręconej Sroki, `generated_tok_s` to tokeny odpowiedzi na czas kroku
+(generowanie + nauczyciel + trening + sync, bez ewaluacji i checkpointu),
+a `rollout_tok_s` dzieli przez samo generowanie. `t_generate` i `t_teacher`
+są mierzone osobno. Wykresy działają dla nowych przebiegów, nie dopisują danych
+do zakończonych runów.
+
 Domyślny `--global-batch-size` to **256 odpowiedzi na krok**, `--samples 1`.
 Przy `--samples 2` oznacza to 128 promptów po dwie odpowiedzi. Alternatywny
 `--prompts-per-step` zachowano dla wcześniejszych komend; konflikt z globalnym

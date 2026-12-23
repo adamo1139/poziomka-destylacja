@@ -18,6 +18,7 @@ import types
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def _grouped_mm(x, w, offs):
@@ -42,6 +43,7 @@ class FusedExperts(nn.Module):
         self.inter = experts[0].gate_proj.weight.shape[0]
         self.act_fn = experts[0].act_fn
         self.chunk_tokens = chunk_tokens
+        self.checkpoint_chunks = True
         self.gate_up = nn.Parameter(torch.stack([
             torch.cat([e.gate_proj.weight, e.up_proj.weight], dim=0) for e in experts
         ]).detach().clone())
@@ -50,10 +52,19 @@ class FusedExperts(nn.Module):
     def forward(self, x, topk_idx, topk_weight):
         """x (T, H), topk_idx/topk_weight (T, K) -> (T, H) w dtype x."""
         if self.chunk_tokens and x.shape[0] > self.chunk_tokens:
+            # Chunking GEMMs alone retains every chunk's K-expanded activations
+            # for backward, including during outer decoder-layer recomputation.
+            # Nested non-reentrant checkpoints retain only compact chunk inputs
+            # and reconstruct one chunk's expert activations at a time.
+            def run_chunk(xc, ic, wc):
+                if self.checkpoint_chunks and torch.is_grad_enabled():
+                    return checkpoint(self._forward_chunk, xc, ic, wc,
+                                      use_reentrant=False, preserve_rng_state=False)
+                return self._forward_chunk(xc, ic, wc)
             return torch.cat([
-                self._forward_chunk(x[start:start + self.chunk_tokens],
-                                    topk_idx[start:start + self.chunk_tokens],
-                                    topk_weight[start:start + self.chunk_tokens])
+                run_chunk(x[start:start + self.chunk_tokens],
+                          topk_idx[start:start + self.chunk_tokens],
+                          topk_weight[start:start + self.chunk_tokens])
                 for start in range(0, x.shape[0], self.chunk_tokens)
             ])
         return self._forward_chunk(x, topk_idx, topk_weight)

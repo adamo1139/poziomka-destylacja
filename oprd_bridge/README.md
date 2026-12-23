@@ -95,7 +95,13 @@ obejmować `--max-seq-len`. Te zmienne można nadpisać przed startem.
 Trening domyślnie używa checkpointingu gradientów, AdamW `foreach=False`,
 reshardowania także korzenia FSDP i bez dodatkowego prefetchu warstw.
 `--moe-chunk-tokens 256` dzieli obliczenia ekspertów na mniejsze porcje,
-ograniczając chwilowe bufory rozwinięcia top-32. Nie skraca sekwencji ani
+z osobnym niereentrantowym checkpointem każdej porcji. Sam podział GEMM nie
+wystarczał: autograd przechowywał aktywacje top-32 wszystkich porcji aż do
+backward, także przy odtwarzaniu całej warstwy. Teraz odtwarza je porcjami.
+Test CPU porównuje forward i wszystkie gradienty, także przy zagnieżdżeniu
+w checkpoincie warstwy, oraz sprawdza spadek pamięci zapisanych aktywacji.
+Nie zastępuje to pomiaru VRAM pełnego treningu FSDP na riggu.
+Nie skraca sekwencji ani
 nie zmienia globalnego batcha; może zwiększyć koszt obliczeń.
 
 `weight_sync.py` konwertuje lokalne shardy do BF16 **przed** all-gather.

@@ -435,7 +435,9 @@ def main():
         cos_sum = torch.zeros(len(args.layers), device=device)
         loss_sum = torch.zeros((), device=device)
         n_micro = int(n_mb)
-        log0(f"STEP {step}: TRAIN start, {n_micro} mikrobatchy/range")
+        log0(f"STEP {step}: TRAIN start, {n_micro} mikrobatchy/range, "
+             f"rank0 allocated={torch.cuda.memory_allocated(device) / 1024**3:.2f} GiB, "
+             f"MoE chunk checkpointing=on (chunk={args.moe_chunk_tokens})")
         last_progress = time.monotonic()
         for k in range(n_micro):
             if k < len(mbs):

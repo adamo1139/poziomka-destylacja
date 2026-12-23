@@ -187,6 +187,37 @@ class SyncTests(unittest.TestCase):
         for p, q in zip(base.parameters(), chunked.parameters()):
             torch.testing.assert_close(p.grad, q.grad)
 
+        # Match the actual nesting: HF checkpoints the whole decoder layer.
+        from torch.utils.checkpoint import checkpoint
+        chunked.zero_grad(set_to_none=True)
+        xx.grad = ww.grad = None
+        with patch('moe_fast._grouped_mm', side_effect=reference_mm), \
+             patch('moe_fast.torch.histc', side_effect=lambda x, **kw: histc(x.float(), **kw)):
+            nested = checkpoint(chunked, xx, idx, ww, use_reentrant=False)
+            nested.square().sum().backward()
+        torch.testing.assert_close(a, nested)
+        torch.testing.assert_close(x.grad, xx.grad)
+        torch.testing.assert_close(weights.grad, ww.grad)
+        for p, q in zip(base.parameters(), chunked.parameters()):
+            torch.testing.assert_close(p.grad, q.grad)
+
+        # Count tensors retained for backward, excluding shared parameter storage.
+        def retained(checkpoint_chunks):
+            chunked.checkpoint_chunks = checkpoint_chunks
+            parameters = {p.untyped_storage().data_ptr() for p in chunked.parameters()}
+            saved = {}
+            def pack(t):
+                storage = t.untyped_storage()
+                if storage.data_ptr() not in parameters:
+                    saved[storage.data_ptr()] = storage.nbytes()
+                return t
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t), \
+                 patch('moe_fast._grouped_mm', side_effect=reference_mm), \
+                 patch('moe_fast.torch.histc', side_effect=lambda x, **kw: histc(x.float(), **kw)):
+                output = chunked(xx, idx, ww)
+            return sum(saved.values())
+        self.assertLess(retained(True), retained(False) / 2)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -5,6 +5,9 @@ set -euo pipefail
 # Wymagana konfiguracja rigga 8x3090 Ti: bez SHM, P2P przez topologie SYS.
 export NCCL_SHM_DISABLE=1
 export NCCL_P2P_LEVEL=SYS
+# SGLang disables cuMem internally. The trainer must use the same allocation
+# mode for the cross-process weight-update communicator (legacy CUDA IPC).
+export NCCL_CUMEM_ENABLE=0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OPRD=${OPRD:-/media/adamo/21c5549f-7ee2-497f-9c44-8fec44fce4ba/projects/OPRD}
 STUDENT=${STUDENT:-$OPRD/poziomka_instruct_eksperyment_bieg15_5214.}

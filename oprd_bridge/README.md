@@ -126,6 +126,11 @@ launcher nie wymusza już lokalnej ścieżki CUDA 12.8. Porty można ustawić pr
 `SG_PORT` i `TEACHER_PORT`; zajęty port przerywa start.
 
 Rigga wymaga `NCCL_SHM_DISABLE=1` i `NCCL_P2P_LEVEL=SYS`; launcher ustawia je
+jawnie. Ustawia też `NCCL_CUMEM_ENABLE=0` dla trenera i serwera, zgodnie
+z ustawieniem SGLanga. Usuwa to zaobserwowaną różnicę trybu alokacji: trener
+używał `P2P/CUMEM`, podczas gdy serwer miał cuMem wyłączone i zgłaszał
+`invalid argument` przy inicjalizacji komunikatora aktualizacji wag. P2P
+pozostaje włączone. Ustawienia są przekazywane
 jawnie dla wszystkich uruchamianych procesów. To konfiguracja tego hosta,
 nie uniwersalne zalecenie dla innych maszyn. Trener inicjalizuje NCCL na wybranym
 GPU i sprawdza `all_reduce` przed ładowaniem modelu oraz ewaluacją.

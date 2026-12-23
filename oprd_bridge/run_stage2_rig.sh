@@ -30,6 +30,14 @@ if [[ -e "$OUT/args.json" || -e "$OUT/metrics.jsonl" ]]; then
   echo "OUT zawiera poprzedni trening. Wybierz nowy katalog: $OUT" >&2
   exit 1
 fi
+# Different NCCL versions can stall during bootstrap before the first transfer.
+# Reuse the trainer's actual library without installing into either environment.
+export OPRD_NCCL_LIBRARY
+OPRD_NCCL_LIBRARY=$("$PY" "$HERE/nccl_runtime.py" --library)
+echo "Sprawdzanie wspolnej biblioteki NCCL (trener / SGLang):"
+"$PY" "$HERE/nccl_runtime.py" --expect-library "$OPRD_NCCL_LIBRARY"
+bash "$HERE/with_cuda_libs.sh" "$SGLANG_PY" "$HERE/nccl_runtime.py" \
+  --expect-library "$OPRD_NCCL_LIBRARY"
 "$PY" "$HERE/preflight.py" --student "$STUDENT" --teacher "$TEACHER" \
   --bridge "$BRIDGE" --sglang-python "$SGLANG_PY"
 "$PY" - "$SG_PORT" "$TEACHER_PORT" <<'PY'

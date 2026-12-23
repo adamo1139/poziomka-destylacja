@@ -137,6 +137,15 @@ przed otwarciem grupy serwera. Przed ewaluacją wykonuje `SYNC PROBE`: przesłan
 niezmienionego końcowego normu i wyczyszczenie KV. Komunikat `SYNC PROBE OK`
 potwierdza rzeczywisty transfer, a nie samo utworzenie obiektu grupy.
 
+Launcher odczytuje faktycznie załadowaną bibliotekę NCCL trenera z `/proc/self/maps`
+(`nccl_runtime.py`) i ustawia `OPRD_NCCL_LIBRARY`. Wrapper SGLanga ładuje ten sam
+plik przez `LD_PRELOAD`, zachowując pozostałe biblioteki CUDA swojego środowiska.
+Przed preflight oba interpretery muszą potwierdzić tę samą ścieżkę biblioteki;
+błąd importu lub inna biblioteka przerywa start. Nie instaluje to pakietów ani
+nie modyfikuje współdzielonych środowisk. Usuwa różnicę NCCL 2.30.7 / 2.28.9
+zaobserwowaną przy zawieszeniu obu stron w `bootstrapInit`; ostatecznym testem
+komunikacji pozostaje `SYNC PROBE OK` na riggu.
+
 `with_cuda_libs.sh` dodaje katalogi bibliotek wheel NVIDIA i `torch/lib` z
 interpretera SGLanga do `LD_LIBRARY_PATH` wyłącznie jego procesu. Dotyczy to
 zarówno preflight, jak i serwera; usuwa problem niewidocznej `libnvrtc.so.13`,

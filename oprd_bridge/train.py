@@ -27,6 +27,7 @@ import random
 import shutil
 import time
 import urllib.request
+from datetime import timedelta
 from pathlib import Path
 
 import common  # noqa: F401  (USE_TF=0)
@@ -38,6 +39,7 @@ import torch.nn.functional as F
 from common import LayerCapture, read_jsonl, render_prompt_ids
 from moe_fast import moe_blocks, patch_model, split_fused_state_dict
 from teacher_server import decode as decode_teacher
+from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics
 
 
 def post(url, payload, timeout=3600):
@@ -59,6 +61,15 @@ class Rollouts:
         self.im_end = tok.convert_tokens_to_ids("<|im_end|>")
         self.prompts = [r for r in read_jsonl(args.prompts) if r.get("split", "train") == "train"]
         self.eval_prompts = [r for r in read_jsonl(args.eval_prompts or args.prompts) if r.get("split") == "val"]
+        # Zachowujemy pelna historie; odrzucamy za dlugie prompty zamiast ucinać rozmowe.
+        budget = args.max_seq_len - args.max_new_tokens
+        for name in ("prompts", "eval_prompts"):
+            rows = getattr(self, name)
+            kept = [p for p in rows if len(render_prompt_ids(tok, p["messages"], False)) <= budget]
+            print(f"{name}: {len(kept)}/{len(rows)} miesci sie w limicie {budget} tokenow promptu", flush=True)
+            setattr(self, name, kept)
+        if not args.offline_cache and (not self.prompts or (args.eval_n and not self.eval_prompts)):
+            raise ValueError("Brak promptow train/val po zastosowaniu limitu dlugosci")
         self.rng = random.Random(args.seed)
         self.order, self.pos = [], 0
         if args.offline_cache:
@@ -83,6 +94,8 @@ class Rollouts:
         if seed is not None:
             sp["sampling_seed"] = seed
         res = post(a.sglang + "/generate", {"input_ids": ids, "sampling_params": sp, "return_logprob": True})
+        if len(res) != len(ids):
+            raise ValueError("SGLang zwrocil niepelna liczbe odpowiedzi")
         seqs = []
         for prompt_ids, r in zip(ids, res):
             lp = r["meta_info"]["output_token_logprobs"]  # [(logprob, token_id, tekst)]
@@ -91,6 +104,10 @@ class Rollouts:
                 continue
             seqs.append({"ids": prompt_ids + out_ids, "start": len(prompt_ids), "s_logp": [t[0] for t in lp],
                          "finish": (r["meta_info"].get("finish_reason") or {}).get("type")})
+        if not seqs:
+            raise ValueError("SGLang nie wygenerowal zadnych tokenow odpowiedzi")
+        if any(len(s["ids"]) > a.max_seq_len for s in seqs):
+            raise ValueError("SGLang przekroczyl limit dlugosci sekwencji")
         return seqs
 
     def score(self, seqs):
@@ -178,6 +195,8 @@ def microbatches(seqs, max_tokens):
     seqs = sorted(seqs, key=lambda s: len(s["ids"]))
     out, cur = [], []
     for s in seqs:
+        if len(s["ids"]) > max_tokens:
+            raise ValueError(f"Sekwencja {len(s['ids'])} przekracza --micro-tokens={max_tokens}")
         if cur and len(s["ids"]) * (len(cur) + 1) > max_tokens:
             out.append(cur)
             cur = []
@@ -226,6 +245,7 @@ def main():
     p.add_argument("--samples", type=int, default=2)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--max-new-tokens", type=int, default=2048)
+    p.add_argument("--max-seq-len", type=int, default=4096, help="Twardy limit prompt + odpowiedz.")
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--warmup", type=float, default=0.03)
     p.add_argument("--weight-decay", type=float, default=0.0)
@@ -233,28 +253,60 @@ def main():
     p.add_argument("--rank", type=int, default=8)
     p.add_argument("--layers", default=",".join(map(str, range(1, 16))), help="Warstwy ucznia w stracie (bez 0).")
     p.add_argument("--train-layers", help="Tylko te warstwy trenowalne (lokalne testy pamieciowe).")
-    p.add_argument("--micro-tokens", type=int, default=2048,
+    p.add_argument("--micro-tokens", type=int, default=4096,
                    help="Tokeny (z paddingiem) na mikrobatch; wejscie ekspertow to x32 tyle wierszy.")
     p.add_argument("--grad-ckpt", action="store_true", help="Gradient checkpointing warstw (mniej pamieci).")
     p.add_argument("--attn", default="sdpa")
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-n", type=int, default=200)
     p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--keep-checkpoints", type=int, default=2, help="Liczba ostatnich eksportow HF; 0 = wszystkie.")
+    p.add_argument("--control-timeout-minutes", type=int, default=120)
+    p.add_argument("--wandb-project", help="Wlacza logowanie metryk do W&B.")
+    p.add_argument("--wandb-entity")
+    p.add_argument("--wandb-name")
+    p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
     p.add_argument("--no-sync", action="store_true", help="Bez aktualizacji SGLanga (tylko testy).")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
     args.layers = [int(x) for x in args.layers.split(",")]
+    if not 0 < args.max_new_tokens < args.max_seq_len <= args.micro_tokens:
+        p.error("Wymagane: 0 < max-new-tokens < max-seq-len <= micro-tokens")
+    if min(args.steps, args.prompts_per_step, args.samples, args.eval_every, args.save_every,
+           args.control_timeout_minutes) < 1 or min(args.eval_n, args.keep_checkpoints) < 0:
+        p.error("Nieprawidlowe liczby krokow, promptow lub checkpointow")
+    if args.temperature != 1.0:
+        p.error("Estymatory KL wymagaja rolloutow z --temperature 1.0")
 
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     torch.cuda.set_device(device)
+    # Dlugie rollouty i ewaluacja czekaja na CPU, bez wiszacych kolektywow NCCL.
+    control = dist.new_group(backend="gloo", timeout=timedelta(minutes=args.control_timeout_minutes))
+
+    def rank0_call(fn):
+        result = [None]
+        if rank == 0:
+            try:
+                result[0] = (True, fn())
+            except Exception as exc:
+                result[0] = (False, f"{type(exc).__name__}: {exc}")
+        dist.broadcast_object_list(result, src=0, group=control)
+        ok, value = result[0]
+        if not ok:
+            raise RuntimeError(value)
+        return value
+
     torch.manual_seed(args.seed)
     out = Path(args.out)
     sync_dir = Path(args.sync_dir or out / "sync")
-    if rank == 0:
+    def prepare_output():
         out.mkdir(parents=True, exist_ok=True)
+        if (out / "args.json").exists() or (out / "metrics.jsonl").exists():
+            raise ValueError(f"Katalog {out} zawiera poprzedni trening; wybierz nowy --out (brak resume)")
         (out / "args.json").write_text(json.dumps(vars(args), indent=2))
+    rank0_call(prepare_output)
 
     from transformers import AutoTokenizer
 
@@ -280,11 +332,33 @@ def main():
     for name, block in moe_blocks(model):
         block.gate.register_forward_hook(gate_hook(name))
 
-    ro = Rollouts(args, tok) if rank == 0 else None
+    ro = None
+    def setup_rollouts():
+        nonlocal ro
+        ro = Rollouts(args, tok)
+    rank0_call(setup_rollouts)
     metrics_f = open(out / "metrics.jsonl", "a") if rank == 0 else None
+    wb = None
+    def setup_wandb():
+        nonlocal wb
+        if args.wandb_project:
+            import wandb
+            wb = wandb.init(project=args.wandb_project, entity=args.wandb_entity,
+                            name=args.wandb_name or out.name, config=vars(args),
+                            dir=str(out), mode=args.wandb_mode)
+            wb.define_metric("optimizer_step")
+            wb.define_metric("train/*", step_metric="optimizer_step")
+            wb.define_metric("eval/*", step_metric="optimizer_step")
+    rank0_call(setup_wandb)
+
+    def record(m):
+        metrics_f.write(json.dumps(m) + "\n")
+        metrics_f.flush()
+        if wb is not None:
+            wb.log(wandb_metrics(m, args.layers))
 
     def evaluate(step):
-        if rank != 0 or args.offline_cache:
+        if args.offline_cache or not args.eval_n:
             return
         prompts = ro.eval_prompts[: args.eval_n]
         seqs = ro.score(ro.generate(prompts, seed=12345))
@@ -292,17 +366,14 @@ def main():
              "len": float(np.mean([len(s["ids"]) - s["start"] for s in seqs])),
              "truncated": float(np.mean([s["finish"] == "length" for s in seqs]))}
         print("EVAL", json.dumps(m), flush=True)
-        metrics_f.write(json.dumps(m) + "\n")
-        metrics_f.flush()
+        record(m)
 
     model.train()
-    evaluate(0)
+    rank0_call(lambda: evaluate(0))
     for step in range(1, args.steps + 1):
         t0 = time.time()
-        seqs = [ro.batch() if rank == 0 else None]
+        seqs = rank0_call(lambda: ro.batch())
         t_roll = time.time() - t0
-        dist.broadcast_object_list(seqs, src=0)
-        seqs = seqs[0]
         # rownowazenie tokenow miedzy rangami, potem wspolna liczba mikrobatchy (FSDP wymaga rownych krokow)
         seqs_sorted = sorted(seqs, key=lambda s: -len(s["ids"]))
         mine = [s for i, s in enumerate(seqs_sorted) if i % world == rank]
@@ -320,7 +391,7 @@ def main():
             else:  # pusty mikrobatch tej rangi - forward/backward z waga 0 dla zgodnosci kolektywow FSDP
                 loss, cos = bridge_loss(model, [seqs_sorted[-1]], P_S, args.layers, device, pad_id)
                 scale, cos = 0.0, cos * 0
-            (loss * scale / n_tok).backward()
+            fsdp_token_mean(loss * scale, n_tok, world).backward()
             loss_sum += loss.detach() * scale
             cos_sum += cos
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
@@ -336,11 +407,11 @@ def main():
         t1 = time.time()
         if not args.no_sync and not args.offline_cache:
             export_hf(model, sync_dir, args.student)
-            if rank == 0:
+            def update_serving():
                 r = post(args.sglang + "/update_weights_from_disk", {"model_path": str(sync_dir)})
                 if not r.get("success"):
                     raise RuntimeError(f"SGLang nie przyjal wag: {r}")
-            dist.barrier()
+            rank0_call(update_serving)
         t_sync = time.time() - t1
 
         if rank == 0:
@@ -355,13 +426,20 @@ def main():
                  "experts_unused": float((expert == 0).float().sum(1).mean()),
                  "t_rollout": round(t_roll, 1), "t_train": round(t_train, 1), "t_sync": round(t_sync, 1)}
             print(json.dumps(m), flush=True)
-            metrics_f.write(json.dumps(m) + "\n")
-            metrics_f.flush()
+            record(m)
         if step % args.eval_every == 0:
-            evaluate(step)
+            rank0_call(lambda: evaluate(step))
         if step % args.save_every == 0 or step == args.steps:
             export_hf(model, out / f"step_{step:05d}", args.student)
+            def finish_checkpoint():
+                (out / f"step_{step:05d}" / "checkpoint_complete").touch()
+                prune_checkpoints(out, args.keep_checkpoints)
+            rank0_call(finish_checkpoint)
             log0(f"checkpoint {out / f'step_{step:05d}'}")
+    if rank == 0:
+        metrics_f.close()
+        if wb is not None:
+            wb.finish()
     dist.destroy_process_group()
 
 

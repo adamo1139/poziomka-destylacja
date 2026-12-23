@@ -71,3 +71,61 @@ a eksport do kluczy per ekspert jest bezstratny.
 Rig: `run_stage2_rig.sh [argumenty train.py]`. GPU0 to SGLang, GPU1 nauczyciel, GPU2–7 trening.
 Lokalnie można przetestować samą mechanikę: `teacher_server.py --dump`, a potem
 `train.py --offline-cache ... --train-layers 15 --no-sync`.
+
+### Kontrola przed startem i monitoring
+
+Launcher wywołuje `preflight.py`: sprawdza pliki wag, most, tokenizer, konstrukcję
+remote code z zainstalowanym Transformers, osiem GPU, forward/backward `grouped_mm`
+oraz rejestrację BailingMoeV2 w osobnym interpreterze SGLanga. `PY` wskazuje
+środowisko treningu/nauczyciela, `SGLANG_PY` środowisko serwowania. Nie trzeba
+instalować SGLanga w środowisku treningowym. `CUDA_HOME_SGLANG` jest opcjonalne;
+launcher nie wymusza już lokalnej ścieżki CUDA 12.8. Porty można ustawić przez
+`SG_PORT` i `TEACHER_PORT`; zajęty port przerywa start.
+
+Remote code tego checkpointu importuje `is_torch_fx_available`, usunięte
+w Transformers 5. `setup_train_env.sh` tworzy osobny `$OPRD/.venv-train`
+z Transformers 4.57.3, tokenizers 0.22.1 i huggingface-hub 0.36.0. Resztę
+bibliotek (w tym Torch i W&B) udostępnia przez plik `.pth` z istniejącego
+venv wskazanego przez `BASE_TRAIN_PY`. Nie kopiuje PyTorcha ani nie zmienia
+bazowego venv. Nowe środowisko zależy od zachowania bazowego katalogu;
+aktualizacja bazowych pakietów wymaga ponownego testu zgodności.
+
+Nowa normalizacja kompensuje uśrednianie gradientów przez FSDP. Rollouty,
+ewaluacja i aktualizacja serwera używają grupy sterującej Gloo (CPU, domyślnie
+120 minut timeoutu), zamiast czekać na długie operacje w kolektywach NCCL.
+
+`--max-seq-len` ogranicza prompt wraz z odpowiedzią. Prompty niemieszczące się
+w budżecie `max-seq-len - max-new-tokens` są pomijane, z podaniem liczby na starcie.
+`--micro-tokens` musi być co najmniej tak duże jak `--max-seq-len` i jest twardym
+limitem. Skrócenie limitów zmienia zbiór używanych promptów; mały limit w teście
+uruchomienia nie jest konfiguracją końcowego eksperymentu.
+
+W&B włącza `--wandb-project poziomka-oprd-bridge`, opcjonalnie `--wandb-entity`,
+`--wandb-name` i `--wandb-mode offline`. Loguje konfigurację, loss, kosinusy
+poszczególnych warstw, KL train/val, długości, truncation, gradient norm,
+obciążenie ekspertów i czasy. Metryki train i eval mają wspólną oś `optimizer_step`.
+Logowanie odbywa się tylko na randze 0; wagi modeli i treści rozmów nie są
+wysyłane jako artefakty. Lokalny `metrics.jsonl` pozostaje dostępny.
+
+`--keep-checkpoints 2` zachowuje dwa ostatnie ukończone eksporty HF (0 = wszystkie).
+Nowy checkpoint zapisuje się przed usunięciem starego: chwilowo potrzeba miejsca
+na trzy eksporty oraz katalog synchronizacji i jego plik tymczasowy. Checkpointy
+zawierają wagi do inferencji, **nie stan optymalizatora do wznowienia treningu**.
+Każde uruchomienie wymaga nowego `OUT`; wznowienie nie jest zaimplementowane.
+
+Przykład krótkiego testu po ustawieniu ścieżek i interpreterów w `env.sh`:
+
+```bash
+source /media/nvme_2tb/maked/poziomka_oprd_bridge/env.sh
+export OUT="$OPRD/runs/smoke-$(date +%Y%m%d-%H%M%S)"
+export SYNC_DIR="$OUT/sync"
+bash "$OPRD/code/run_stage2_rig.sh" \
+  --steps 3 --prompts-per-step 6 --samples 1 \
+  --max-new-tokens 256 --max-seq-len 2048 --micro-tokens 2048 \
+  --grad-ckpt --eval-n 4 --eval-every 3 --save-every 3 --keep-checkpoints 1 \
+  --wandb-project poziomka-oprd-bridge --wandb-name "$(basename "$OUT")"
+```
+
+Test obejmuje generowanie, nauczyciela, FSDP, synchronizację nowych wag do SGLanga,
+ewaluację i eksport. Dopiero jego wynik potwierdza zgodność całego stosu na riggu.
+Testy lokalne: `python -m unittest discover -s oprd_bridge -p test_training_utils.py -v`.

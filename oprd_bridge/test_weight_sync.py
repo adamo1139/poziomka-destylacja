@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
@@ -17,7 +17,8 @@ from torch.distributed.tensor import distribute_tensor, Shard
 
 from moe_fast import FusedExperts, split_fused_state_dict
 from weight_sync import (ServingSync, checked, full_bf16, hf_views,
-                         init_update_group, tensor_buckets)
+                         init_update_group, tensor_buckets, sync_model,
+                         require_independent_nccl)
 
 
 def distributed_worker(rank, init_file, port_file):
@@ -56,6 +57,29 @@ def reference_mm(x, w, offs):
 
 
 class SyncTests(unittest.TestCase):
+    def test_device_bound_default_group_rejected_before_server_request(self):
+        group = SimpleNamespace(bound_device_id=torch.device('cuda:0'))
+        with patch('weight_sync.dist.is_initialized', return_value=True), \
+             patch('torch.distributed.distributed_c10d._get_default_group', return_value=group), \
+             patch('weight_sync.post_json') as post:
+            with self.assertRaisesRegex(RuntimeError, 'ncclCommSplit'):
+                ServingSync('http://localhost:30000')
+            post.assert_not_called()
+            group.bound_device_id = None
+            require_independent_nccl()
+
+    def test_startup_probe_sends_only_unchanged_norm(self):
+        norm = torch.arange(8, dtype=torch.bfloat16)
+        state = {'model.norm.weight': norm, 'model.layers.0.weight': torch.ones(4, 4)}
+        sender = Mock()
+        with patch('weight_sync.torch.cuda.synchronize'):
+            sync_model(SimpleNamespace(state_dict=lambda: state), sender, lambda fn: fn(),
+                       names=['model.norm.weight'])
+        sender.send.assert_called_once()
+        self.assertEqual(sender.send.call_args.args[0], 'model.norm.weight')
+        torch.testing.assert_close(sender.send.call_args.args[1], norm, rtol=0, atol=0)
+        sender.finish.assert_called_once_with()
+
     def test_checkpoint_remains_loadable_with_original_expert_names(self):
         from safetensors.torch import load_file
         from train import export_hf

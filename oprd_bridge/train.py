@@ -306,8 +306,10 @@ def main():
 
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
     torch.cuda.set_device(device)
-    # Eager init: bledy komunikacji ujawniaja sie przed ladowaniem modelu i ewaluacja.
-    dist.init_process_group("nccl", device_id=device)
+    # Do NOT bind device_id: c10d would then split this communicator when rank 0
+    # creates the independent serving group, waiting forever for the other ranks.
+    # set_device above and the immediate tensor collective still verify NCCL early.
+    dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     probe = torch.ones(1, device=device)
     dist.all_reduce(probe)
@@ -376,6 +378,10 @@ def main():
         if not args.no_sync and not args.offline_cache:
             sender = ServingSync(args.sglang, args.sync_bucket_mb, args.sync_port)
     rank0_call(setup_sync)
+    if not args.no_sync and not args.offline_cache:
+        log0("SYNC PROBE start: niezmienione model.norm.weight -> SGLang (NCCL)")
+        sync_model(model, sender, rank0_call, names=["model.norm.weight"])
+        log0("SYNC PROBE OK: transfer NCCL i flush KV zakonczone przed ewaluacja")
     metrics_f = open(out / "metrics.jsonl", "a") if rank == 0 else None
     wb = None
     def setup_wandb():

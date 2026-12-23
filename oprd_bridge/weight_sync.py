@@ -30,7 +30,22 @@ def checked(result):
     return result
 
 
+def require_independent_nccl():
+    # c10d's helper inherits split_from from a device-bound default group, even
+    # with a separate TCPStore and an empty global_ranks list. Only trainer rank
+    # 0 joins this group; the other FSDP ranks cannot participate in CommSplit.
+    from torch.distributed.distributed_c10d import _get_default_group
+    if dist.is_initialized() and _get_default_group().bound_device_id is not None:
+        raise RuntimeError(
+            "Weight sync requires a default NCCL group created WITHOUT device_id; "
+            "set CUDA device first and initialize NCCL with the all_reduce probe. "
+            "Otherwise ncclCommSplit waits for FSDP ranks outside the serving group."
+        )
+
+
 def init_update_group(store, group_name, backend="nccl", rank=0, world_size=2):
+    if backend == "nccl":
+        require_independent_nccl()
     # Same store protocol as SGLang's init_custom_process_group. An explicit
     # TCPStore avoids torchrun's TORCHELASTIC_USE_AGENT_STORE rendezvous override.
     # Inspect the keyword rather than comparing version strings (2.14 < 2.6).
@@ -89,6 +104,8 @@ def tensor_buckets(named_tensors, max_bytes):
 class ServingSync:
     """Rank-0 sender; SGLang TP=1 on a separate GPU, using native distributed API."""
     def __init__(self, url, bucket_mb=64, port=0):
+        # Reject the unsafe configuration before starting the server rendezvous.
+        require_independent_nccl()
         self.url = url.rstrip("/")
         self.max_bytes = bucket_mb * 1024**2
         self.group_name = "oprd_" + uuid.uuid4().hex
@@ -136,9 +153,12 @@ class ServingSync:
 
 
 @torch.no_grad()
-def sync_model(model, sender, rank0_call):
+def sync_model(model, sender, rank0_call, names=None):
     gather_time, send_time, nbytes = 0.0, 0.0, 0
-    for name, tensor in model.state_dict().items():
+    state = model.state_dict()
+    if names is not None:
+        state = {name: state[name] for name in names}
+    for name, tensor in state.items():
         start = time.perf_counter()
         full = full_bf16(tensor)
         torch.cuda.synchronize()

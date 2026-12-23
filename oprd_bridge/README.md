@@ -129,6 +129,13 @@ Rigga wymaga `NCCL_SHM_DISABLE=1` i `NCCL_P2P_LEVEL=SYS`; launcher ustawia je
 jawnie dla wszystkich uruchamianych procesów. To konfiguracja tego hosta,
 nie uniwersalne zalecenie dla innych maszyn. Trener inicjalizuje NCCL na wybranym
 GPU i sprawdza `all_reduce` przed ładowaniem modelu oraz ewaluacją.
+Domyślna grupa NCCL jest tworzona **bez `device_id`**, po `set_device`.
+Przekazanie `device_id` włącza automatyczne `ncclCommSplit` także przy budowie
+osobnej grupy aktualizacji wag. Wtedy rank 0 czeka na pozostałe rangi FSDP,
+które nie uczestniczą w transferze do SGLanga. Kod odrzuca tę konfigurację
+przed otwarciem grupy serwera. Przed ewaluacją wykonuje `SYNC PROBE`: przesłanie
+niezmienionego końcowego normu i wyczyszczenie KV. Komunikat `SYNC PROBE OK`
+potwierdza rzeczywisty transfer, a nie samo utworzenie obiektu grupy.
 
 `with_cuda_libs.sh` dodaje katalogi bibliotek wheel NVIDIA i `torch/lib` z
 interpretera SGLanga do `LD_LIBRARY_PATH` wyłącznie jego procesu. Dotyczy to

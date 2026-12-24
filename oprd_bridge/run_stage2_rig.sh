@@ -21,7 +21,7 @@ PY=${PY:-python3}                         # srodowisko z torch>=2.10 (F.grouped_
 SG_PORT=${SG_PORT:-30000}
 OBJECTIVE=${OBJECTIVE:-bridge}
 TEACHER_PORT=${TEACHER_PORT:-30100}
-SG_CONCURRENCY=${SG_CONCURRENCY:-32}
+SG_CONCURRENCY=${SG_CONCURRENCY:-128}
 SG_MEM_FRACTION=${SG_MEM_FRACTION:-0.75}
 SG_CONTEXT_LENGTH=${SG_CONTEXT_LENGTH:-4096}
 if [[ -n "${CUDA_HOME_SGLANG:-}" ]]; then
@@ -64,7 +64,7 @@ CUDA_VISIBLE_DEVICES=0 SGLANG_ENABLE_JIT_DEEPGEMM=0 \
   > "$OUT/sglang.log" 2>&1 &
 SG_PID=$!
 CUDA_VISIBLE_DEVICES=1 "$PY" "$HERE/teacher_server.py" --teacher "$TEACHER" --bridge "$BRIDGE" --objective "$OBJECTIVE" \
-  --port "$TEACHER_PORT" --batch-tokens "${TEACHER_BATCH_TOKENS:-2048}" > "$OUT/teacher.log" 2>&1 &
+  --port "$TEACHER_PORT" --batch-tokens "${TEACHER_BATCH_TOKENS:-16384}" > "$OUT/teacher.log" 2>&1 &
 T_PID=$!
 
 deadline=$((SECONDS + 1800))

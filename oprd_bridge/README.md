@@ -112,10 +112,10 @@ przed jednym krokiem AdamW. `--micro-sequences 1` ogranicza jednoczesny forward,
 a `--micro-tokens` ogranicza padding. Puste rangi wykonują mikrobatch o zerowej
 wadze; normalizacja nadal odpowiada średniej po wszystkich tokenach odpowiedzi.
 
-SGLang otrzymuje cały batch, kolejkuje żądania i przetwarza do **32 równocześnie**
-(`SG_CONCURRENCY=32`, także rozmiar CUDA Graphs). `SG_MEM_FRACTION=0.75`
+SGLang otrzymuje cały batch, kolejkuje żądania i przetwarza do **128 równocześnie**
+(`SG_CONCURRENCY=128`, także rozmiar CUDA Graphs). `SG_MEM_FRACTION=0.75`
 zostawia większy zapas na grafy i transfer wag. `SG_CONTEXT_LENGTH=4096` musi
-obejmować `--max-seq-len`. Te zmienne można nadpisać przed startem.
+obejmować `--max-seq-len`. Budżet nauczyciela z paddingiem wynosi `TEACHER_BATCH_TOKENS=16384`. Te zmienne można nadpisać przed startem.
 
 Trening domyślnie używa checkpointingu gradientów, AdamW `foreach=False`,
 reshardowania także korzenia FSDP i bez dodatkowego prefetchu warstw.

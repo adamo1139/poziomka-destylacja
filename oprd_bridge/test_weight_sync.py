@@ -84,7 +84,8 @@ class SyncTests(unittest.TestCase):
         from safetensors.torch import load_file
         from train import export_hf
         state = {'model.layers.1.mlp.fused_experts.gate_up': torch.arange(240.).reshape(5, 8, 6),
-                 'model.layers.1.mlp.fused_experts.down': torch.arange(120.).reshape(5, 6, 4)}
+                 'model.layers.1.mlp.fused_experts.down': torch.arange(120.).reshape(5, 6, 4),
+                 'model.layers.1.mlp.gate.weight': torch.tensor([[1.000123, .1234567]])}
         with tempfile.TemporaryDirectory() as root:
             src, dst = Path(root) / 'src', Path(root) / 'out'
             src.mkdir()
@@ -95,7 +96,8 @@ class SyncTests(unittest.TestCase):
             expected = split_fused_state_dict(state)
             self.assertEqual(set(saved), set(expected))
             for name in expected:
-                torch.testing.assert_close(saved[name], expected[name].bfloat16(), rtol=0, atol=0)
+                target = expected[name].float() if '.mlp.gate.' in name else expected[name].bfloat16()
+                torch.testing.assert_close(saved[name], target, rtol=0, atol=0)
             self.assertTrue((dst / 'config.json').is_file())
 
     def test_sharded_bf16_gather_and_independent_group(self):

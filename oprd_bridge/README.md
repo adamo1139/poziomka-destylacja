@@ -76,6 +76,20 @@ Lokalnie można przetestować samą mechanikę: `teacher_server.py --dump`, a po
 
 ### Batch 256, pamięć i synchronizacja bez dysku
 
+Trening 250 kroków: `--lr 1e-5 --warmup 0.03 --lr-schedule constant`.
+Pierwsze 7 aktualizacji rozgrzewa LR, potem pozostaje `1e-5`, bez decay.
+Metryka `train/lr` podaje LR faktycznie użyty w aktualizacji, nie następny.
+
+`--rolling-save-every 10` zapisuje same wagi do `rolling/step_XXXXX`.
+`rolling/latest` wskazuje najnowszy ukończony zapis. Nowy katalog jest publikowany
+po zakończeniu eksportu, dopiero potem usuwany jest poprzedni; przerwany zapis
+nie usuwa poprzedniego kompletnego checkpointu. Chwilowo mieszczą się dwa eksporty.
+`--save-every 85 --keep-checkpoints 0` zachowuje stałe eksporty w głównym katalogu
+runu: dla 250 kroków są to 85, 170 oraz końcowy 250. Retencja rolling ich nie dotyka.
+W obu rodzajach eksportu routery (`.mlp.gate.*`) mają FP32, pozostałe wagi BF16.
+Nie zapisujemy stanów AdamW, schedulera ani RNG; nie jest to dokładne wznowienie.
+Każdy eksport ma około 8 GB. `--rolling-save-every 0` wyłącza zapis tymczasowy.
+
 W&B: sekcja `charts/` zawiera zbiorcze wykresy straty Bridge, gradientu, LR,
 podobieństwa wszystkich warstw, KL train/eval, długości i ucięć odpowiedzi,
 czasów etapów, synchronizacji, VRAM i tok/s. Aktualizuje się po pierwszym kroku,

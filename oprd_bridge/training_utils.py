@@ -3,6 +3,35 @@
 from pathlib import Path
 import re
 import shutil
+import math
+import os
+
+
+def lr_multiplier(step, warmup_steps, total_steps, schedule="constant"):
+    if step < warmup_steps:
+        return (step + 1) / max(1, warmup_steps)
+    if schedule == "constant":
+        return 1.0
+    if schedule == "cosine":
+        return 0.5 * (1 + math.cos(math.pi * (step - warmup_steps) /
+                                 max(1, total_steps - warmup_steps)))
+    raise ValueError(f"Unknown LR schedule: {schedule}")
+
+
+def publish_rolling_checkpoint(root, step):
+    """Publish a completed export before pruning the previous generation."""
+    root = Path(root)
+    name = f"step_{step:05d}"
+    pending = root / ("." + name + ".tmp")
+    if not (pending / "model.safetensors").is_file():
+        raise FileNotFoundError(pending / "model.safetensors")
+    (pending / "checkpoint_complete").touch()
+    pending.rename(root / name)
+    pointer = root / ".latest.tmp"
+    pointer.unlink(missing_ok=True)
+    pointer.symlink_to(name, target_is_directory=True)
+    os.replace(pointer, root / "latest")
+    prune_checkpoints(root, 1)
 
 
 def resolve_batch_size(global_batch, prompts, samples):

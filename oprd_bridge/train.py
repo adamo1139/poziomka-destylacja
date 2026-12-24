@@ -21,7 +21,6 @@ Lokalnie bez SGLanga i nauczyciela: --offline-cache (z teacher_server.py --dump)
 
 import argparse
 import json
-import math
 import os
 import random
 import shutil
@@ -39,8 +38,9 @@ import torch.nn.functional as F
 from common import LayerCapture, read_jsonl, render_prompt_ids
 from moe_fast import moe_blocks, patch_model
 from teacher_server import decode as decode_teacher
-from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics, resolve_batch_size
-from weight_sync import ServingSync, sync_model, full_bf16, hf_views
+from training_utils import (fsdp_token_mean, prune_checkpoints, resolve_batch_size,
+                            lr_multiplier, publish_rolling_checkpoint)
+from weight_sync import ServingSync, sync_model, checkpoint_tensor, hf_views
 from wandb_charts import TrainingCharts
 
 
@@ -191,7 +191,7 @@ def export_hf(model, out_dir, src_dir):
     from safetensors.torch import save_file
     sd = {}
     for name, tensor in model.state_dict().items():
-        full = full_bf16(tensor)
+        full = checkpoint_tensor(name, tensor)
         if dist.get_rank() == 0:
             sd.update({key: value.contiguous() for key, value in hf_views(name, full.cpu())})
         del full
@@ -269,6 +269,8 @@ def main():
     p.add_argument("--max-seq-len", type=int, default=4096, help="Twardy limit prompt + odpowiedz.")
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--warmup", type=float, default=0.03)
+    p.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant",
+                   help="Po warmup: staly LR (domyslnie) lub cosine decay.")
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--rank", type=int, default=8)
@@ -283,8 +285,10 @@ def main():
     p.add_argument("--attn", default="sdpa")
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-n", type=int, default=200)
-    p.add_argument("--save-every", type=int, default=100)
-    p.add_argument("--keep-checkpoints", type=int, default=2, help="Liczba ostatnich eksportow HF; 0 = wszystkie.")
+    p.add_argument("--save-every", type=int, default=85, help="Stale eksporty HF; dodatkowo ostatni krok.")
+    p.add_argument("--rolling-save-every", type=int, default=10,
+                   help="Zastepowany checkpoint samych wag; 0 = wylacz.")
+    p.add_argument("--keep-checkpoints", type=int, default=0, help="Retencja stalych eksportow HF; 0 = wszystkie.")
     p.add_argument("--control-timeout-minutes", type=int, default=120)
     p.add_argument("--wandb-project", help="Wlacza logowanie metryk do W&B.")
     p.add_argument("--wandb-entity")
@@ -303,8 +307,10 @@ def main():
         p.error("Wymagane: 0 < max-new-tokens < max-seq-len <= micro-tokens")
     if min(args.steps, args.prompts_per_step, args.samples, args.eval_every, args.save_every,
            args.control_timeout_minutes, args.micro_sequences, args.sync_bucket_mb) < 1 or min(
-               args.eval_n, args.keep_checkpoints, args.moe_chunk_tokens) < 0:
+               args.eval_n, args.keep_checkpoints, args.moe_chunk_tokens, args.rolling_save_every) < 0:
         p.error("Nieprawidlowe liczby krokow, promptow lub checkpointow")
+    if not 0 <= args.warmup < 1:
+        p.error("warmup musi byc w przedziale [0, 1)")
     if args.temperature != 1.0:
         p.error("Estymatory KL wymagaja rolloutow z --temperature 1.0")
 
@@ -359,8 +365,8 @@ def main():
     opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.999),
                             weight_decay=args.weight_decay, foreach=False)
     warm = max(1, int(args.warmup * args.steps))
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: (s + 1) / warm if s < warm else
-                                              0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, args.steps - warm))))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: lr_multiplier(s, warm, args.steps, args.lr_schedule))
 
     # obciazenie ekspertow: histogram wyborow routera na warstwe
     load = {}
@@ -470,6 +476,7 @@ def main():
                 last_progress = time.monotonic()
         log0(f"STEP {step}: OPTIMIZER start")
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
+        used_lr = opt.param_groups[0]["lr"]
         opt.step()
         sched.step()
         opt.zero_grad(set_to_none=True)
@@ -498,7 +505,7 @@ def main():
             share = expert / expert.sum(1, keepdim=True)
             m = {"step": step, "loss": float(loss_sum / n_tok), "cos": float(np.mean(cos_l)),
                  "cos_layers": [round(c, 4) for c in cos_l], "grad_norm": float(grad_norm),
-                 "lr": sched.get_last_lr()[0], "tokens": int(n_tok), **kl_stats(seqs),
+                 "lr": used_lr, "tokens": int(n_tok), **kl_stats(seqs),
                  "len": float(n_tok) / len(seqs),
                  "truncated": float(np.mean([s.get("finish") == "length" for s in seqs])),
                  "expert_max_share": float(share.max(1).values.mean() * share.shape[1]),  # 1.0 = rowno
@@ -514,6 +521,11 @@ def main():
             record(m)
         if step % args.eval_every == 0:
             rank0_call(lambda: evaluate(step))
+        if args.rolling_save_every and step % args.rolling_save_every == 0:
+            rolling = out / "rolling"
+            export_hf(model, rolling / f".step_{step:05d}.tmp", args.student)
+            rank0_call(lambda: publish_rolling_checkpoint(rolling, step))
+            log0(f"rolling checkpoint {rolling / 'latest'} (step {step}, weights only)")
         if step % args.save_every == 0 or step == args.steps:
             export_hf(model, out / f"step_{step:05d}", args.student)
             def finish_checkpoint():

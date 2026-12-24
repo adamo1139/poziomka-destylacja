@@ -6,9 +6,44 @@ import torch
 
 from training_utils import fsdp_token_mean, prune_checkpoints, wandb_metrics, resolve_batch_size
 from train import microbatches
+from training_utils import lr_multiplier, publish_rolling_checkpoint
 
 
 class TrainingTests(unittest.TestCase):
+    def test_constant_lr_after_warmup_including_last_update(self):
+        p = torch.nn.Parameter(torch.ones(()))
+        opt = torch.optim.AdamW([p], lr=1e-5)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_multiplier(s, 7, 250))
+        used = []
+        for _ in range(250):
+            used.append(opt.param_groups[0]['lr'])
+            p.grad = torch.ones_like(p)
+            opt.step()
+            sched.step()
+        self.assertAlmostEqual(used[0], 1e-5 / 7)
+        self.assertEqual(used[6:], [1e-5] * 244)
+
+    def test_rolling_publish_retains_old_until_new_export_complete(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            permanent = root / 'step_00085'
+            permanent.mkdir()
+            rolling = root / 'rolling'
+            first = rolling / '.step_00010.tmp'
+            first.mkdir(parents=True)
+            (first / 'model.safetensors').write_bytes(b'first')
+            publish_rolling_checkpoint(rolling, 10)
+            second = rolling / '.step_00020.tmp'
+            second.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                publish_rolling_checkpoint(rolling, 20)
+            self.assertEqual((rolling / 'latest' / 'model.safetensors').read_bytes(), b'first')
+            (second / 'model.safetensors').write_bytes(b'second')
+            publish_rolling_checkpoint(rolling, 20)
+            self.assertFalse((rolling / 'step_00010').exists())
+            self.assertEqual((rolling / 'latest' / 'model.safetensors').read_bytes(), b'second')
+            self.assertTrue(permanent.is_dir())
+
     def test_global_batch_and_samples(self):
         self.assertEqual(resolve_batch_size(None, None, 1), (256, 256))
         self.assertEqual(resolve_batch_size(256, None, 2), (128, 256))

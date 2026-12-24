@@ -70,6 +70,14 @@ def full_bf16(tensor):
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
+def checkpoint_tensor(name, tensor):
+    """HF export: routers FP32, other floating-point tensors BF16."""
+    if ".mlp.gate." not in name:
+        return full_bf16(tensor)
+    tensor = tensor.detach().float()
+    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+
 def hf_views(name, value):
     """Views, not copies, of the original HF parameters (including all experts)."""
     if name.endswith(".fused_experts.gate_up"):

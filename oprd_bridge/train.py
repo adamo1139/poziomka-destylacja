@@ -42,6 +42,7 @@ from training_utils import (fsdp_token_mean, prune_checkpoints, resolve_batch_si
                             lr_multiplier, publish_rolling_checkpoint)
 from weight_sync import ServingSync, sync_model, checkpoint_tensor, hf_views
 from wandb_charts import TrainingCharts
+from opd_loss import opd_loss, patch_opd_head
 
 
 def post(url, payload, timeout=3600):
@@ -124,8 +125,12 @@ class Rollouts:
         res = decode_teacher(post(a.teacher + "/score", {
             "seqs": [{"ids": s["ids"], "start": s["start"]} for s in seqs],
             "layers": a.layers, "rank": a.rank})["results"])
+        if len(res) != len(seqs):
+            raise ValueError('Teacher returned an incomplete batch')
         for s, r in zip(seqs, res):
-            s["z"], s["t_logp"] = torch.from_numpy(r["z"].copy()), r["logp"]
+            s['t_logp'] = r['logp']
+            if a.objective == 'bridge':
+                s['z'] = torch.from_numpy(r['z'].copy())
         self.teacher_seconds = time.monotonic() - started
         print(f"TEACHER done: {len(seqs)} odpowiedzi, {self.teacher_seconds:.1f}s", flush=True)
         return seqs
@@ -158,17 +163,18 @@ def build_model(args, device):
     if args.grad_ckpt:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     train_layers = set(map(int, args.train_layers.split(","))) if args.train_layers else None
+    token_opd = args.objective == 'sampled-opd'
     for name, p in model.named_parameters():
         frozen = (
-            name.startswith("lm_head") or name == "model.norm.weight"  # strata nie dochodzi do wyjscia
+            ((name.startswith("lm_head") or name == "model.norm.weight") and not token_opd)
             or ".mlp.gate.weight" in name  # router
             or (train_layers is not None and not any(name.startswith(f"model.layers.{l}.") for l in train_layers))
         )
         p.requires_grad_(not frozen)
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     # master wagi w fp32; rzutujemy warstwa po warstwie, zeby nie trzymac calego modelu w fp32 na jednej karcie.
-    # Forward idzie przez model.model (bez LM head), wiec to on jest korzeniem FSDP; lm_head zostaje
-    # w bf16 bez shardowania - jest zamrozony i nie bierze udzialu w stracie.
+    # Decoder jest korzeniem FSDP. W Bridge glowa jest zamrozona w BF16;
+    # sampled OPD ma dodatkowy shardowany, trenowalny LM head.
     # Zamrozone czesci zostaja w bf16 (przy --train-layers caly model w fp32 nie zmiescilby sie lokalnie).
     trainable = lambda m: any(p.requires_grad for p in m.parameters())
     for layer in model.model.layers:
@@ -180,6 +186,19 @@ def build_model(args, device):
         layer.set_modules_to_backward_prefetch([])
     if trainable(model.get_input_embeddings()):  # w Bailingu: model.word_embeddings
         model.get_input_embeddings().float()
+    if token_opd:
+        if model.get_output_embeddings().weight is model.get_input_embeddings().weight:
+            raise ValueError('OPD head sharding requires untied input/output embeddings')
+        model.model.norm.float()
+        head = model.get_output_embeddings()
+        patch_opd_head(head, args.opd_logit_chunk)
+        head.float()
+        # Keep cached rollout/teacher log-probs in FP32, not BF16 input autocast.
+        head_mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32,
+                                       cast_forward_inputs=False)
+        fully_shard(head, mp_policy=head_mp, reshard_after_forward=True)
+        head.set_modules_to_forward_prefetch([])
+        head.set_modules_to_backward_prefetch([])
     fully_shard(model.model, mp_policy=mp, reshard_after_forward=True)
     model.model.set_modules_to_forward_prefetch([])
     model.model.set_modules_to_backward_prefetch([])
@@ -250,7 +269,9 @@ def bridge_loss(model, mb, P_S, layers, device, pad_id):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--student", required=True)
-    p.add_argument("--bridge", required=True)
+    p.add_argument("--bridge")
+    p.add_argument("--objective", choices=['bridge', 'sampled-opd'], default='bridge')
+    p.add_argument("--opd-logit-chunk", type=int, default=128)
     p.add_argument("--prompts", required=True, help="JSONL z prompts.py (split=train).")
     p.add_argument("--eval-prompts", help="JSONL z promptami val (domyslnie split=val z --prompts).")
     p.add_argument("--out", required=True)
@@ -297,6 +318,12 @@ def main():
     p.add_argument("--no-sync", action="store_true", help="Bez aktualizacji SGLanga (tylko testy).")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
+    if args.objective == 'bridge' and not args.bridge:
+        p.error('--bridge is required for Bridge training')
+    if args.objective == 'sampled-opd' and (args.offline_cache or args.train_layers or args.no_sync):
+        p.error('sampled-opd requires fresh rollouts, weight sync and training the full backbone/head')
+    if args.opd_logit_chunk < 1:
+        p.error('--opd-logit-chunk must be positive')
     try:
         args.prompts_per_step, args.global_batch_size = resolve_batch_size(
             args.global_batch_size, args.prompts_per_step, args.samples)
@@ -354,12 +381,16 @@ def main():
 
     tok = AutoTokenizer.from_pretrained(args.student)
     pad_id = tok.pad_token_id or 0
-    bridge = torch.load(args.bridge)
-    P_S = {l: bridge["P_S"][l][: args.rank].to(device).float() for l in args.layers}
+    P_S = None
+    if args.objective == 'bridge':
+        bridge = torch.load(args.bridge)
+        P_S = {l: bridge["P_S"][l][: args.rank].to(device).float() for l in args.layers}
     model = build_model(args, device)
     params = [p for p in model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in params)  # DTensor: numel globalny
     log0(f"world {world}, trenowalne parametry {n_train / 1e9:.2f}B, warstwy straty {args.layers}, r={args.rank}")
+    log0(f'objective={args.objective}; ' + ('Bridge loss only' if args.objective == 'bridge' else
+         'sampled-token OPD only; LM head + final norm trainable, router frozen'))
     log0(f"global batch {args.global_batch_size} odpowiedzi = {args.prompts_per_step} promptow x {args.samples}; "
          f"{world} rang treningu, micro-sequences={args.micro_sequences}, akumulacja gradientow")
     opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.999),
@@ -449,7 +480,7 @@ def main():
         dist.all_reduce(n_mb, op=dist.ReduceOp.MAX)
         n_tok = torch.tensor(float(sum(len(s["ids"]) - s["start"] for s in seqs)), device=device)
         load.clear()
-        cos_sum = torch.zeros(len(args.layers), device=device)
+        cos_sum = torch.zeros(len(args.layers) if args.objective == 'bridge' else 3, device=device)
         loss_sum = torch.zeros((), device=device)
         n_micro = int(n_mb)
         log0(f"STEP {step}: TRAIN start, {n_micro} mikrobatchy/range, "
@@ -457,12 +488,13 @@ def main():
              f"MoE chunk checkpointing=on (chunk={args.moe_chunk_tokens})")
         last_progress = time.monotonic()
         for k in range(n_micro):
-            if k < len(mbs):
-                loss, cos = bridge_loss(model, mbs[k], P_S, args.layers, device, pad_id)
-                scale = 1.0
-            else:  # pusty mikrobatch tej rangi - forward/backward z waga 0 dla zgodnosci kolektywow FSDP
-                loss, cos = bridge_loss(model, [seqs_sorted[-1]], P_S, args.layers, device, pad_id)
-                scale, cos = 0.0, cos * 0
+            mb = mbs[k] if k < len(mbs) else [seqs_sorted[-1]]
+            if args.objective == 'bridge':
+                loss, cos = bridge_loss(model, mb, P_S, args.layers, device, pad_id)
+            else:
+                loss, cos = opd_loss(model, mb, device, pad_id)
+            scale = 1.0 if k < len(mbs) else 0.0
+            cos = cos * scale
             fsdp_token_mean(loss * scale, n_tok, world).backward()
             loss_sum += loss.detach() * scale
             cos_sum += cos
@@ -512,6 +544,12 @@ def main():
                  "experts_unused": float((expert == 0).float().sum(1).mean()),
                  "t_rollout": round(t_roll, 1), "t_train": round(t_train, 1), "t_sync": round(t_sync, 1)}
             m.update(sync_metrics)
+            if args.objective == 'sampled-opd':
+                # The policy-gradient surrogate may be negative; not a KL estimate.
+                m['opd_surrogate'] = m.pop('loss')
+                m.pop('cos')
+                m.pop('cos_layers')
+                m.update(zip(('student_nll', 'teacher_nll', 'train_rollout_logp_abs_diff'), cos_l))
             m.update(t_generate=ro.generate_seconds, t_teacher=ro.teacher_seconds)
             m.update({"sequences": len(seqs), "microbatches_per_rank": int(n_mb),
                       "peak_allocated_gib": float(memory[0] / 1024**3),

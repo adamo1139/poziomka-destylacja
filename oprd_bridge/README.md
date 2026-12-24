@@ -253,3 +253,50 @@ Testy lokalne: `python -m unittest discover -s oprd_bridge -p test_training_util
 Testy transferu i gradientów MoE: `python -m unittest discover -s oprd_bridge -p test_weight_sync.py -v`.
 Test transferu CPU uruchamia dwie rangi Gloo i lokalny TCPStore; potrzebuje
 uprawnień do połączeń lokalnych. Nie zastępuje testu NCCL i SGLanga na riggu.
+
+## Sampled-token OPD: naprawa checkpointu Bridge-250
+
+`run_opd_repair_rig.sh` ustawia `--objective sampled-opd` i zaczyna od
+`$OPRD/runs/train250-20261224-010955/step_00250` (nadpisanie: `REPAIR_STUDENT`).
+Nowy katalog `OUT` i nowy optimizer; checkpoint wejsciowy pozostaje nietkniety.
+
+Kazdy krok generuje swieze odpowiedzi aktualnego ucznia w SGLang, a Instruktor
+ocenia prawdopodobienstwo **tych samych wylosowanych tokenow** w tych samych
+prefiksach. Minimalizujemy tokenowa srednia
+`stop_gradient(logq_rollout - logp_teacher) * logq_current`.
+Jeden batch to jedna aktualizacja, bez ponownego uzycia rolloutow, PPO,
+argmax nauczyciela, cache off-policy ani straty Bridge. Temperatura 1, top-p 1.
+To tokenowy estymator policy-gradient, a nie pelne KL po slowniku.
+
+Trenowane sa backbone, final norm i LM head; router pozostaje zamrozony.
+Glowa jest shardowana FSDP, a logits liczone z checkpointingiem w kawalkach po
+128 tokenow odpowiedzi, zamiast trzymania batch × sekwencja × slownik.
+Zapis wag nadal BF16, router FP32, bez stanow optimizera.
+
+W&B: `train/opd_surrogate` moze byc ujemne i samo nie jest KL.
+`train/student_nll`, `train/teacher_nll` i
+`train/train_rollout_logp_abs_diff` pokazuja logproby oraz rozjazd trenera i
+serwera. KL treningowe pochodzi z rolloutow przed aktualizacja; eval jest po
+synchronizacji wag. Ocena downstream pozostaje kryterium naprawy modelu.
+
+Testy CPU sprawdzaja oczekiwany gradient reverse KL dla pojedynczego prefiksu,
+zgodnosc gradientow chunkowanej glowy, maskowanie/shift tokenow i format serwera.
+Sciezka OPD z FSDP wymaga smoke testu na GPU przed dluzszym treningiem.
+Przyklad (na riggu, po `git pull`):
+
+```bash
+source /media/nvme_2tb/maked/poziomka_oprd_bridge/env.sh
+export CODE="$OPRD/repo/oprd_bridge"
+export PY="$OPRD/.venv-train/bin/python"
+export SGLANG_PY="$HOME/projects/sglang/bin/python"
+export OUT="$OPRD/runs/smoke-opd-repair-$(date +%Y%m%d-%H%M%S)"
+bash "$CODE/run_opd_repair_rig.sh" \
+  --steps 3 --lr 1e-5 --warmup 0.03 --lr-schedule constant \
+  --global-batch-size 256 --samples 1 \
+  --max-new-tokens 256 --max-seq-len 2048 \
+  --micro-sequences 32 --micro-tokens 65536 \
+  --moe-chunk-tokens 256 --opd-logit-chunk 128 --grad-ckpt \
+  --eval-n 8 --eval-every 3 \
+  --rolling-save-every 0 --save-every 3 --keep-checkpoints 1 \
+  --wandb-project poziomka-opd-repair --wandb-name "$(basename "$OUT")"
+```

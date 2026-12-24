@@ -20,6 +20,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -40,16 +41,19 @@ class Teacher:
             ).eval()
         else:
             self.model = load_model(args.teacher, args.device, attn=args.attn)
-        bridge = torch.load(args.bridge)
-        self.phi = bridge["phi"]
-        self.P_T = [p.to(self.device) for p in bridge["P_T"]]  # (r_max, d_T) dla warstwy ucznia l
-        self.mu_T = [m.to(self.device) for m in bridge["mu_T"]]
+        self.objective = getattr(args, 'objective', 'bridge')
+        self.logit_chunk = getattr(args, 'logit_chunk', 128)
+        if self.objective == 'bridge':
+            bridge = torch.load(args.bridge)
+            self.phi = bridge["phi"]
+            self.P_T = [p.to(self.device) for p in bridge["P_T"]]
+            self.mu_T = [m.to(self.device) for m in bridge["mu_T"]]
         self.batch_tokens = args.batch_tokens
         self.lock = threading.Lock()
 
     @torch.no_grad()
     def score(self, seqs, layers, rank):
-        t_layers = sorted({self.phi[l] for l in layers})
+        t_layers = sorted({self.phi[l] for l in layers}) if self.objective == 'bridge' else []
         out = [None] * len(seqs)
         order = sorted(range(len(seqs)), key=lambda i: len(seqs[i]["ids"]))
         batches, cur = [], []
@@ -73,17 +77,27 @@ class Teacher:
                 ids[b, : len(s)] = torch.tensor(s)
                 mask[b, : len(s)] = 1
             ids, mask = ids.to(self.device), mask.to(self.device)
-            with LayerCapture(self.model, t_layers) as cap:
+            with (LayerCapture(self.model, t_layers) if t_layers else nullcontext()) as cap:
                 last = decoder(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
             for b, i in enumerate(batch):
                 start, end = seqs[i]["start"], len(seqs[i]["ids"])
-                z = torch.stack([
-                    (cap.outputs[self.phi[l]][b, start:end].to(self.device).float() - self.mu_T[l])
-                    @ self.P_T[l][:rank].T for l in layers
-                ])
-                logits = head(last[b, start - 1: end - 1]).float()  # przy offloadzie accelerate sam przenosi wejscie
-                logp = torch.log_softmax(logits, -1).gather(-1, ids[b, start:end, None].to(logits.device))[:, 0]
-                out[i] = {"z": z.half().cpu().numpy(), "logp": logp.cpu().tolist()}
+                z = None
+                if cap is not None:
+                    z = torch.stack([
+                        (cap.outputs[self.phi[l]][b, start:end].to(self.device).float() - self.mu_T[l])
+                        @ self.P_T[l][:rank].T for l in layers
+                    ]).half().cpu().numpy()
+                parts = []
+                for pos in range(start, end, self.logit_chunk):
+                    stop = min(pos + self.logit_chunk, end)
+                    logits = head(last[b, pos - 1:stop - 1]).float()
+                    lp = -torch.nn.functional.cross_entropy(
+                        logits, ids[b, pos:stop].to(logits.device), reduction='none')
+                    parts.append(lp.cpu())
+                    del logits
+                out[i] = {"logp": torch.cat(parts).tolist()}
+                if z is not None:
+                    out[i]['z'] = z
             completed += len(batch)
             if batch_idx == 0 or batch_idx + 1 == len(batches) or time.monotonic() - last_progress >= 30:
                 print(f"SCORE {completed}/{len(seqs)} sekwencji, "
@@ -93,13 +107,13 @@ class Teacher:
 
 
 def encode(results):
-    return [{"z": base64.b64encode(r["z"].tobytes()).decode(), "shape": list(r["z"].shape), "logp": r["logp"]}
-            for r in results]
+    return [dict(logp=r['logp'], **({"z": base64.b64encode(r['z'].tobytes()).decode(),
+                                   "shape": list(r['z'].shape)} if 'z' in r else {})) for r in results]
 
 
 def decode(results):
-    return [{"z": np.frombuffer(base64.b64decode(r["z"]), dtype=np.float16).reshape(r["shape"]), "logp": r["logp"]}
-            for r in results]
+    return [dict(logp=r['logp'], **({"z": np.frombuffer(base64.b64decode(r['z']),
+                          dtype=np.float16).reshape(r['shape'])} if 'z' in r else {})) for r in results]
 
 
 def serve(teacher, args):
@@ -152,7 +166,9 @@ def dump(teacher, args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--teacher", required=True)
-    p.add_argument("--bridge", required=True)
+    p.add_argument("--bridge")
+    p.add_argument("--objective", choices=['bridge', 'sampled-opd'], default='bridge')
+    p.add_argument("--logit-chunk", type=int, default=128)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--attn", default="sdpa")
     p.add_argument("--max-gpu-mem", help="Np. 11GiB: offload nadmiarowych warstw na CPU (lokalnie na 16 GB).")
@@ -166,6 +182,12 @@ def main():
     p.add_argument("--layers", default=",".join(map(str, range(1, 16))))
     p.add_argument("--rank", type=int, default=8)
     args = p.parse_args()
+    if args.objective == 'bridge' and not args.bridge:
+        p.error('--bridge is required for Bridge scoring')
+    if args.logit_chunk < 1:
+        p.error('--logit-chunk must be positive')
+    if args.dump and args.objective != 'bridge':
+        p.error('--dump currently supports only Bridge scoring')
     teacher = Teacher(args)
     if args.dump:
         dump(teacher, args)

@@ -19,6 +19,7 @@ OUT=${OUT:-$OPRD/stage2-instruktor7b-bieg15-run1}
 SGLANG_PY=${SGLANG_PY:-$OPRD/sglang-venv/bin/python}
 PY=${PY:-python3}                         # srodowisko z torch>=2.10 (F.grouped_mm na SM86) i transformers
 SG_PORT=${SG_PORT:-30000}
+OBJECTIVE=${OBJECTIVE:-bridge}
 TEACHER_PORT=${TEACHER_PORT:-30100}
 SG_CONCURRENCY=${SG_CONCURRENCY:-32}
 SG_MEM_FRACTION=${SG_MEM_FRACTION:-0.75}
@@ -42,7 +43,7 @@ echo "Sprawdzanie wspolnej biblioteki NCCL (trener / SGLang):"
 bash "$HERE/with_cuda_libs.sh" "$SGLANG_PY" "$HERE/nccl_runtime.py" \
   --expect-library "$OPRD_NCCL_LIBRARY"
 "$PY" "$HERE/preflight.py" --student "$STUDENT" --teacher "$TEACHER" \
-  --bridge "$BRIDGE" --sglang-python "$SGLANG_PY"
+  --bridge "$BRIDGE" --objective "$OBJECTIVE" --sglang-python "$SGLANG_PY"
 "$PY" - "$SG_PORT" "$TEACHER_PORT" <<'PY'
 import socket, sys
 for port in sys.argv[1:]:
@@ -62,7 +63,7 @@ CUDA_VISIBLE_DEVICES=0 SGLANG_ENABLE_JIT_DEEPGEMM=0 \
   --chunked-prefill-size 2048 \
   > "$OUT/sglang.log" 2>&1 &
 SG_PID=$!
-CUDA_VISIBLE_DEVICES=1 "$PY" "$HERE/teacher_server.py" --teacher "$TEACHER" --bridge "$BRIDGE" \
+CUDA_VISIBLE_DEVICES=1 "$PY" "$HERE/teacher_server.py" --teacher "$TEACHER" --bridge "$BRIDGE" --objective "$OBJECTIVE" \
   --port "$TEACHER_PORT" --batch-tokens "${TEACHER_BATCH_TOKENS:-2048}" > "$OUT/teacher.log" 2>&1 &
 T_PID=$!
 
@@ -85,6 +86,6 @@ TRAIN_ALLOC_CONF=${TRAIN_ALLOC_CONF:-backend:native,expandable_segments:True}
 echo "Allocator treningu: $TRAIN_ALLOC_CONF"
 PYTORCH_ALLOC_CONF="$TRAIN_ALLOC_CONF" PYTORCH_CUDA_ALLOC_CONF="$TRAIN_ALLOC_CONF" \
 CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 "$PY" -m torch.distributed.run --standalone --nproc-per-node 6 "$HERE/train.py" \
-  --student "$STUDENT" --bridge "$BRIDGE" --prompts "$TRAIN_PROMPTS" --eval-prompts "$EVAL_PROMPTS" \
+  --student "$STUDENT" --bridge "$BRIDGE" --objective "$OBJECTIVE" --prompts "$TRAIN_PROMPTS" --eval-prompts "$EVAL_PROMPTS" \
   --out "$OUT" --sglang "http://127.0.0.1:$SG_PORT" \
   --teacher "http://127.0.0.1:$TEACHER_PORT" "$@" 2>&1 | tee -a "$OUT/train.log"

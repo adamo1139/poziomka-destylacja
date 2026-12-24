@@ -15,7 +15,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--student", required=True)
     p.add_argument("--teacher", required=True)
-    p.add_argument("--bridge", required=True)
+    p.add_argument("--bridge")
+    p.add_argument("--objective", choices=['bridge', 'sampled-opd'], default='bridge')
     p.add_argument("--sglang-python", required=True)
     p.add_argument("--cpu-only", action="store_true", help="Pomin sprawdzenie GPU (tylko lokalna kontrola).")
     a = p.parse_args()
@@ -37,17 +38,20 @@ def main():
     common.check_same_vocab(st, tt)
     if st.chat_template != tt.chat_template:
         raise ValueError("Rozne szablony: sprawdz zgodnosc z mostem")
-    bridge = torch.load(a.bridge, map_location="cpu", weights_only=True)
-    if bridge["b_S"] is not None:
-        raise ValueError("Trening nie obsluguje mostu z biasem")
-    tc = AutoConfig.from_pretrained(a.teacher, local_files_only=True)
-    assert len(bridge["P_S"]) == config.num_hidden_layers
-    for ps, pt, mu, layer in zip(bridge["P_S"], bridge["P_T"], bridge["mu_T"], bridge["phi"]):
-        assert ps.shape == (bridge["r_max"], config.hidden_size)
-        assert pt.shape == (bridge["r_max"], tc.hidden_size)
-        assert mu.shape == (tc.hidden_size,) and 0 <= layer < tc.num_hidden_layers
-        assert all(torch.isfinite(t).all().item() for t in (ps, pt, mu))
-    print("Pliki, tokenizer, most i konstrukcja modelu: OK", flush=True)
+    if a.objective == 'bridge':
+        if not a.bridge:
+            p.error('--bridge is required for Bridge training')
+        bridge = torch.load(a.bridge, map_location="cpu", weights_only=True)
+        if bridge["b_S"] is not None:
+            raise ValueError("Trening nie obsluguje mostu z biasem")
+        tc = AutoConfig.from_pretrained(a.teacher, local_files_only=True)
+        assert len(bridge["P_S"]) == config.num_hidden_layers
+        for ps, pt, mu, layer in zip(bridge["P_S"], bridge["P_T"], bridge["mu_T"], bridge["phi"]):
+            assert ps.shape == (bridge["r_max"], config.hidden_size)
+            assert pt.shape == (bridge["r_max"], tc.hidden_size)
+            assert mu.shape == (tc.hidden_size,) and 0 <= layer < tc.num_hidden_layers
+            assert all(torch.isfinite(t).all().item() for t in (ps, pt, mu))
+    print(f"Pliki, tokenizer i konstrukcja modelu: OK (objective={a.objective})", flush=True)
     if not a.cpu_only:
         if torch.cuda.device_count() < 8:
             raise RuntimeError("Launcher wymaga 8 dostepnych GPU")

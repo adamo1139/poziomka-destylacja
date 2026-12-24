@@ -19,6 +19,9 @@ class TrainingCharts:
         groups = {
             "bridge_loss": ("Normalized Bridge loss", ["train/loss"]),
             "opd_surrogate": ("OPD policy-gradient surrogate (not KL)", ['train/opd_surrogate']),
+            "opd_rewards": ("Token reward distribution", [f'train/reward_{key}' for key in
+                              ('min', 'p05', 'median', 'p95', 'max', 'mean')]),
+            "opd_reward_scale": ("Token reward scale", ['train/reward_std', 'train/reward_abs_mean']),
             "opd_nll": ("Response token NLL", ['train/student_nll', 'train/teacher_nll']),
             "train_serve_gap": ("Mean absolute trainer / rollout log-prob difference", ['train/train_rollout_logp_abs_diff']),
             "grad_norm": ("Gradient norm", ["train/grad_norm"]),

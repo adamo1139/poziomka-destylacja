@@ -10,4 +10,4 @@ if [[ ! -f "$STUDENT/checkpoint_complete" ]]; then
   echo "Brak kompletnego checkpointu do naprawy: $STUDENT" >&2
   exit 1
 fi
-exec bash "$HERE/run_stage2_rig.sh" "$@"
+exec bash "$HERE/run_stage2_rig.sh" --opd-reward "${OPD_REWARD:-power}" --power-alpha "${POWER_ALPHA:-1}" "$@"

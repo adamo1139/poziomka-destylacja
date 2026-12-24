@@ -21,6 +21,16 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(plots['charts/bridge_cosine']['keys'],
                          ['train/cos_layer_1', 'train/cos_layer_15'])
 
+    def test_power_reward_panels(self):
+        charts = TrainingCharts([])
+        charts.update({'step': 1, 'opd_surrogate': -.1, 'reward_min': -.5,
+                       'reward_max': .8, 'reward_std': .2, 'reward_abs_mean': .1})
+        plots = charts.plots(SimpleNamespace(line_series=lambda **kw: kw))
+        self.assertEqual(plots['charts/opd_rewards']['keys'],
+                         ['train/reward_min', 'train/reward_max'])
+        self.assertEqual(plots['charts/opd_reward_scale']['ys'], [[.2], [.1]])
+        self.assertNotIn('charts/bridge_loss', plots)
+
     def test_empty_and_offline_metrics(self):
         charts = TrainingCharts([1])
         self.assertEqual(charts.plots(None), {})

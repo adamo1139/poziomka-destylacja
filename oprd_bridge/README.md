@@ -300,3 +300,30 @@ bash "$CODE/run_opd_repair_rig.sh" \
   --rolling-save-every 0 --save-every 3 --keep-checkpoints 1 \
   --wandb-project poziomka-opd-repair --wandb-name "$(basename "$OUT")"
 ```
+
+
+### PowerOPD (domyslny wariant launchera naprawy)
+
+Launcher `run_opd_repair_rig.sh` domyslnie podaje `--opd-reward power --power-alpha 1`.
+W `train.py` domyslny reward pozostaje `log-ratio`, zeby zachowac poprzednie wywolania.
+PowerOPD stosuje odlaczona od grafu nagrode `p_teacher**alpha - p_rollout**alpha`,
+a strata to `-reward * logq_current`, usredniona po tokenach odpowiedzi calego batcha.
+Nie dzielimy nagrody przez alpha i nie stosujemy normalizacji ani clippingu nagrod.
+Dla alpha=1 to roznica prawdopodobienstw; nagroda miesci sie w [-1, 1].
+To inna funkcja wag tokenow, nie nieobciazony estymator gradientu reverse KL.
+Zwykle KL nadal logujemy osobno do porownania obu wariantow.
+
+Parametry mozna podac jawnie w powyzszej komendzie:
+`--opd-reward power --power-alpha 1` lub `--opd-reward log-ratio` dla kontroli.
+Kazdy wariant nalezy uruchamiac z nowym OUT, od tego samego checkpointu 250.
+Pozostale parametry (LR 1e-5, warmup i staly LR, batch 256, mikrobatche do 32,
+NCCL, BF16 z routerem FP32) pozostaja bez zmian.
+
+W&B zapisuje `reward_min/p05/median/p95/max/mean/std/abs_mean` dla wszystkich
+wygenerowanych tokenow batcha oraz wykresy rozkladu i skali nagrody. Wartosci
+obliczane sa z logprobow sprzed aktualizacji. Obserwuj tez eval KL, dlugosc i
+jakosc odpowiedzi: sam mniejszy gradient nie dowodzi poprawy modelu.
+
+Metoda: https://arxiv.org/abs/2606.17199 ; kod autorow: https://github.com/EIT-NLP/PowerOPD .
+Testy CPU obejmuja zakres, znak, odlaczenie nagrod, walidacje alpha, gradienty
+chunkowanej glowy i statystyki. GPU/FSDP nadal wymaga trzy-krokowego smoke testu.

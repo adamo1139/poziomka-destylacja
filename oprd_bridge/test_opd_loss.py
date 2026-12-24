@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from torch import nn
-from opd_loss import surrogate, sampled_logp, patch_opd_head, response_inputs, opd_loss
+from opd_loss import surrogate, sampled_logp, patch_opd_head, response_inputs, opd_loss, token_reward, reward_stats
 from teacher_server import Teacher, encode, decode
 
 class Decoder(nn.Module):
@@ -66,6 +66,56 @@ class OPDTests(unittest.TestCase):
         for p, q in zip(head.parameters(), dense.parameters()):
             torch.testing.assert_close(p.grad, q.grad)
         self.assertFalse(lp.requires_grad)
+
+    def test_power_reward_bounds_sign_precision_and_detachment(self):
+        old = torch.tensor([-10000., -1., -.2, -2., 0.], requires_grad=True)
+        teacher = torch.tensor([-1., -10000., -.200001, -2., -10000.], requires_grad=True)
+        for alpha in (.1, 1., 5., 100.):
+            reward = token_reward(old, teacher, 'power', alpha)
+            expected = (teacher.double().exp().pow(alpha) - old.double().exp().pow(alpha)).float()
+            torch.testing.assert_close(reward, expected, atol=1e-7, rtol=2e-5)
+            self.assertTrue(torch.isfinite(reward).all())
+            self.assertTrue((reward.abs() <= 1).all())
+            self.assertFalse(reward.requires_grad)
+            self.assertEqual(reward[3].item(), 0.)
+        for alpha in (0., -1., float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                token_reward(old, teacher, 'power', alpha)
+
+    def test_power_chunk_gradient_matches_dense_and_direction(self):
+        torch.manual_seed(4)
+        head = nn.Linear(5, 11)
+        dense = copy.deepcopy(head)
+        patch_opd_head(head, 3, reward='power', alpha=1.)
+        h = torch.randn(8, 5, requires_grad=True)
+        hd = h.detach().clone().requires_grad_()
+        labels = torch.arange(8)
+        old, teacher = -torch.rand(8) * 5, -torch.rand(8) * 5
+        loss, _ = head(h, labels, old, teacher)
+        lp = sampled_logp(dense(hd), labels)
+        expected = -(lp * (teacher.exp() - old.exp())).sum()
+        loss.backward()
+        expected.backward()
+        torch.testing.assert_close(loss, expected)
+        torch.testing.assert_close(h.grad, hd.grad)
+        for p, q in zip(head.parameters(), dense.parameters()):
+            torch.testing.assert_close(p.grad, q.grad)
+        # Teacher favors sampled token 0: gradient descent must raise its logit.
+        logits = torch.zeros(2, requires_grad=True)
+        surrogate(logits.log_softmax(0)[:1], torch.tensor([-.693147]),
+                  torch.tensor([-.1]), 'power', 1.).backward()
+        self.assertLess(logits.grad[0].item(), 0.)
+        self.assertGreater(logits.grad[1].item(), 0.)
+
+    def test_reward_stats_use_all_tokens(self):
+        seqs = sequences()
+        stats = reward_stats(seqs, 'power', 1.)
+        reward = torch.tensor([t for s in seqs for t in s['t_logp']]).exp() - torch.tensor(
+            [t for s in seqs for t in s['s_logp']]).exp()
+        self.assertAlmostEqual(stats['reward_mean'], reward.mean().item())
+        self.assertAlmostEqual(stats['reward_std'], reward.std(unbiased=False).item())
+        self.assertLessEqual(stats['reward_min'], stats['reward_p05'])
+        self.assertLessEqual(stats['reward_p95'], stats['reward_max'])
 
     def test_response_shift_and_padding(self):
         last = torch.arange(40).reshape(2, 4, 5).float()

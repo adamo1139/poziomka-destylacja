@@ -42,7 +42,7 @@ from training_utils import (fsdp_token_mean, prune_checkpoints, resolve_batch_si
                             lr_multiplier, publish_rolling_checkpoint)
 from weight_sync import ServingSync, sync_model, checkpoint_tensor, hf_views
 from wandb_charts import TrainingCharts
-from opd_loss import opd_loss, patch_opd_head
+from opd_loss import opd_loss, patch_opd_head, validate_reward, reward_stats
 
 
 def post(url, payload, timeout=3600):
@@ -191,7 +191,7 @@ def build_model(args, device):
             raise ValueError('OPD head sharding requires untied input/output embeddings')
         model.model.norm.float()
         head = model.get_output_embeddings()
-        patch_opd_head(head, args.opd_logit_chunk)
+        patch_opd_head(head, args.opd_logit_chunk, args.opd_reward, args.power_alpha)
         head.float()
         # Keep cached rollout/teacher log-probs in FP32, not BF16 input autocast.
         head_mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32,
@@ -272,6 +272,8 @@ def main():
     p.add_argument("--bridge")
     p.add_argument("--objective", choices=['bridge', 'sampled-opd'], default='bridge')
     p.add_argument("--opd-logit-chunk", type=int, default=128)
+    p.add_argument("--opd-reward", choices=['log-ratio', 'power'], default='log-ratio')
+    p.add_argument("--power-alpha", type=float, default=1.0)
     p.add_argument("--prompts", required=True, help="JSONL z prompts.py (split=train).")
     p.add_argument("--eval-prompts", help="JSONL z promptami val (domyslnie split=val z --prompts).")
     p.add_argument("--out", required=True)
@@ -318,6 +320,12 @@ def main():
     p.add_argument("--no-sync", action="store_true", help="Bez aktualizacji SGLanga (tylko testy).")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
+    try:
+        validate_reward(args.opd_reward, args.power_alpha)
+    except ValueError as exc:
+        p.error(str(exc))
+    if args.objective == 'bridge' and args.opd_reward != 'log-ratio':
+        p.error('--opd-reward power requires --objective sampled-opd')
     if args.objective == 'bridge' and not args.bridge:
         p.error('--bridge is required for Bridge training')
     if args.objective == 'sampled-opd' and (args.offline_cache or args.train_layers or args.no_sync):
@@ -390,7 +398,7 @@ def main():
     n_train = sum(p.numel() for p in params)  # DTensor: numel globalny
     log0(f"world {world}, trenowalne parametry {n_train / 1e9:.2f}B, warstwy straty {args.layers}, r={args.rank}")
     log0(f'objective={args.objective}; ' + ('Bridge loss only' if args.objective == 'bridge' else
-         'sampled-token OPD only; LM head + final norm trainable, router frozen'))
+         f'sampled-token OPD, reward={args.opd_reward}, alpha={args.power_alpha}; LM head + final norm trainable, router frozen'))
     log0(f"global batch {args.global_batch_size} odpowiedzi = {args.prompts_per_step} promptow x {args.samples}; "
          f"{world} rang treningu, micro-sequences={args.micro_sequences}, akumulacja gradientow")
     opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.999),
@@ -550,6 +558,7 @@ def main():
                 m.pop('cos')
                 m.pop('cos_layers')
                 m.update(zip(('student_nll', 'teacher_nll', 'train_rollout_logp_abs_diff'), cos_l))
+                m.update(reward_stats(seqs, args.opd_reward, args.power_alpha))
             m.update(t_generate=ro.generate_seconds, t_teacher=ro.teacher_seconds)
             m.update({"sequences": len(seqs), "microbatches_per_rank": int(n_mb),
                       "peak_allocated_gib": float(memory[0] / 1024**3),
